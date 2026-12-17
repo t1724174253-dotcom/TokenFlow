@@ -1,0 +1,13 @@
+# 本机运行状态与汇率缓存
+显示平台.txt
+人民币行情.txt
+汇率.txt
+*.tmp
+
+# 编译产物、预览与本地备份
+双平台用量监控.exe
+*.exe
+预览版/
+备份_UI优化前/
+TokenFlow源码交接.zip
+TokenFlow开发交接.md
