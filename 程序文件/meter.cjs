@@ -4,12 +4,20 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const os = require('node:os');
 const readline = require('node:readline');
-const codex = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-const ag = 'D:\\Agents Outputs\\Antigravity\\brain';
+const hasZstd = typeof zlib.zstdDecompressSync === 'function';
 const cache = new Map();
 const num = n => Math.max(0, Number(n) || 0);
 function vector(u) {
   return [u.input_tokens,u.cached_input_tokens,u.output_tokens,u.total_tokens,u.cache_write_input_tokens].map(num);
+}
+function parseTime(v, fallback) {
+  if (v == null || v === '') return fallback;
+  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e11 ? v * 1000 : v;
+  const s = String(v).trim();
+  if (/^\d{10}$/.test(s)) return Number(s) * 1000;
+  if (/^\d{13}$/.test(s)) return Number(s);
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : fallback;
 }
 function parse(file, provider) {
   let data = fs.readFileSync(file);
@@ -59,7 +67,6 @@ function dsh(file) {
     const p=JSON.parse(line);
     if(p.type==='session') {
       session=p.id;
-
     }
     const u=p.data?.usage;
     if(!u || p.type!=='assistant/message') return;
@@ -107,6 +114,138 @@ function readProject(file,provider) {
   }
   return {events:[...records.values()],errors,id:file,provider};
 }
+function parseGeminiCli(file) {
+  const events=[];
+  let errors=0;
+  try {
+    const mtime=fs.statSync(file).mtimeMs;
+    const doc=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+    const msgs=Array.isArray(doc.messages)?doc.messages:[];
+    for(let i=0;i<msgs.length;i++) {
+      const m=msgs[i];
+      if(!m || !m.tokens)continue;
+      const t=m.tokens;
+      const rawIn=num(t.input), hit=num(t.cached), out=num(t.output)+num(t.thoughts)+num(t.tool);
+      const tot=num(t.total);
+      const input=(rawIn>=hit && tot>0 && Math.abs((rawIn+out)-tot)<=Math.abs((rawIn+hit+out)-tot))?rawIn:(rawIn+hit);
+      const total=tot>0?Math.max(tot,input+out):(input+out);
+      if(!total)continue;
+      const time=parseTime(m.timestamp ?? doc.lastUpdated ?? doc.startTime, mtime);
+      const id=m.id || (file+':'+i);
+      events.push({key:id,time,model:m.model || doc.model || 'gemini',values:[input,hit,out,total,0]});
+    }
+  } catch {errors++;}
+  return {events,errors,id:file,provider:'G'};
+}
+function parseOpenCode(file) {
+  const events=[];
+  let errors=0;
+  try {
+    const mtime=fs.statSync(file).mtimeMs;
+    const raw=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+    const list=Array.isArray(raw)?raw:[raw];
+    for(let i=0;i<list.length;i++) {
+      const obj=list[i];
+      if(!obj || (obj.role && obj.role!=='assistant') || !obj.tokens)continue;
+      const t=obj.tokens;
+      const rawIn=num(t.input), hit=num(t.cache?.read), write=num(t.cache?.write);
+      const input=rawIn+hit+write;
+      const out=num(t.output)+num(t.reasoning);
+      const total=input+out;
+      if(!total)continue;
+      const time=parseTime(obj.time?.completed ?? obj.time?.created ?? obj.timestamp, mtime);
+      const id=obj.id || (file+':'+i);
+      events.push({key:id,time,model:obj.modelID || obj.model || 'unknown',values:[input,hit,out,total,write]});
+    }
+  } catch {errors++;}
+  return {events,errors,id:file,provider:'O'};
+}
+function parseCline(file) {
+  const events=[];
+  let errors=0;
+  try {
+    const mtime=fs.statSync(file).mtimeMs;
+    const list=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+    if(!Array.isArray(list))return {events,errors,id:file,provider:'R'};
+    for(let i=0;i<list.length;i++) {
+      const m=list[i];
+      if(!m || m.say!=='api_req_started' || typeof m.text!=='string')continue;
+      try {
+        const info=JSON.parse(m.text);
+        const rawIn=num(info.tokensIn), out=num(info.tokensOut), write=num(info.cacheWrites), hit=num(info.cacheReads);
+        const input=rawIn+hit+write, total=input+out;
+        if(!total)continue;
+        const time=parseTime(m.ts, mtime);
+        events.push({key:file+':'+i,time,model:info.model || info.apiModelId || 'unknown',values:[input,hit,out,total,write]});
+      } catch {errors++;}
+    }
+  } catch {errors++;}
+  return {events,errors,id:file,provider:'R'};
+}
+function extractGenericItem(obj,file,idx,mtime) {
+  if(!obj || typeof obj!=='object')return null;
+  if(obj.role==='user' || obj.type==='user')return null;
+  const u=obj.usage || obj.tokens || obj.data?.usage || obj.message?.usage || obj.payload?.info?.last_token_usage ||
+    ((obj.input_tokens!=null || obj.prompt_tokens!=null || obj.inputTokens!=null)?obj:null);
+  if(!u || typeof u!=='object')return null;
+  let input=0, hit=0, out=0, total=0, write=0;
+  if(u.prompt_tokens!=null || u.completion_tokens!=null) {
+    hit=num(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? u.cache_read_input_tokens);
+    const pt=num(u.prompt_tokens);
+    input=pt>=hit?pt:(pt+hit);
+    out=num(u.completion_tokens ?? u.output_tokens);
+    total=Math.max(num(u.total_tokens),input+out);
+  } else if(u.input_tokens!=null || u.inputTokens!=null || u.input!=null) {
+    hit=num(u.cache_read_input_tokens ?? u.cacheReadTokens ?? u.cache_read_tokens ?? u.cached ?? u.cache?.read);
+    write=num(u.cache_creation_input_tokens ?? u.cacheWriteTokens ?? u.cache?.write);
+    const inVal=num(u.input_tokens ?? u.inputTokens ?? u.input);
+    out=num(u.output_tokens ?? u.outputTokens ?? u.output)+num(u.reasoning);
+    const totVal=num(u.total_tokens ?? u.total);
+    if(inVal>=hit && totVal>0 && Math.abs((inVal+out)-totVal)<=Math.abs((inVal+hit+out)-totVal)) input=inVal+write;
+    else input=inVal+hit+write;
+    total=Math.max(totVal,input+out);
+  } else {
+    return null;
+  }
+  if(!total)return null;
+  const time=parseTime(obj.timestamp ?? obj.created_at ?? obj.ts ?? obj.time?.completed ?? obj.time?.created ?? obj.time ?? obj.created, mtime);
+  const id=obj.request_id || obj.requestId || obj.id || obj.uuid || obj.message?.id || (file+':'+idx);
+  const model=obj.model || obj.modelID || obj.message?.model || obj.data?.message?.source?.model || u.model || 'unknown';
+  return {key:String(id),time,model:String(model),values:[input,hit,out,total,write]};
+}
+function parseGeneric(file,provider) {
+  const records=new Map();
+  let errors=0;
+  try {
+    const s=fs.statSync(file);
+    if(s.size>100*1024*1024)return {events:[],errors:0,id:file,provider};
+    let text='';
+    if(file.endsWith('.zst')) text=zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8');
+    else text=fs.readFileSync(file,'utf8');
+    text=text.replace(/^\uFEFF/,'').trim();
+    if(!text)return {events:[],errors:0,id:file,provider};
+    if(file.endsWith('.json')) {
+      const doc=JSON.parse(text);
+      const arr=Array.isArray(doc)?doc:(Array.isArray(doc.messages)?doc.messages:Array.isArray(doc.events)?doc.events:Array.isArray(doc.entries)?doc.entries:[doc]);
+      for(let i=0;i<arr.length;i++) {
+        const e=extractGenericItem(arr[i],file,i,s.mtimeMs);
+        if(e && (!records.has(e.key) || records.get(e.key).values[3]<=e.values[3])) records.set(e.key,e);
+      }
+    } else {
+      const lines=text.split('\n');
+      for(let i=0;i<lines.length;i++) {
+        const line=lines[i].trim();
+        if(!line || line[0]!=='{')continue;
+        try {
+          const obj=JSON.parse(line);
+          const e=extractGenericItem(obj,file,i,s.mtimeMs);
+          if(e && (!records.has(e.key) || records.get(e.key).values[3]<=e.values[3])) records.set(e.key,e);
+        } catch {}
+      }
+    }
+  } catch {errors++;}
+  return {events:[...records.values()],errors,id:file,provider};
+}
 function prices(name,hour) {
   if (/^deepseek-(v4-pro|v4-flash|v4-flash-vision-exp|v4\.1-flash(-1214)?|flash)$/.test(name)) {
     const day=new Date(hour.slice(0,10)+'T00:00:00Z').getUTCDay();
@@ -124,25 +263,73 @@ function prices(name,hour) {
   if (name==='gemini-4-neon') return [3,.15,15];
   if (name==='gemini-4-carbon') return [4,.2,20];
 }
+function loadOverrides() {
+  const cfg=process.env.TOKENFLOW_CONFIG;
+  if(!cfg || !fs.existsSync(cfg))return {};
+  try {
+    const raw=JSON.parse(fs.readFileSync(cfg,'utf8').replace(/^\uFEFF/,''));
+    const out={};
+    for(const k of ['C','A','W','D','Q','L','G','O','R']) {
+      if(typeof raw[k]==='string' && raw[k].trim()) out[k]=raw[k].trim();
+    }
+    return out;
+  } catch {return {};}
+}
+function loadCustomProviders() {
+  const cfg=process.env.TOKENFLOW_CUSTOM;
+  if(!cfg || !fs.existsSync(cfg))return [];
+  try {
+    const raw=JSON.parse(fs.readFileSync(cfg,'utf8').replace(/^\uFEFF/,''));
+    if(!Array.isArray(raw))return [];
+    return raw.filter(x=>x && typeof x.key==='string' && typeof x.path==='string' && x.key.trim() && x.path.trim())
+      .map(x=>({key:x.key.trim(),path:x.path.trim()}));
+  } catch {return [];}
+}
 function scan(cutoff) {
-  let errors=0;
-  const active=new Set(), sessions=new Map(), groups=new Map();
+  let errors=0, skippedZstd=false;
+  const active=new Set(), sessions=new Map(), groups=new Map(), seenDirs=new Set();
+  const ov=loadOverrides(), customList=loadCustomProviders(), home=os.homedir();
+  const appData=process.env.APPDATA || path.join(home,'AppData','Roaming');
+  const files={A:0,C:0,W:0,D:0,Q:0,L:0,G:0,O:0,R:0};
+  for(const cp of customList) files[cp.key]=0;
+
+  function claimDir(dir) {
+    if(!dir || !fs.existsSync(dir))return false;
+    try {
+      const real=fs.realpathSync(dir).toLowerCase();
+      if(seenDirs.has(real))return false;
+      seenDirs.add(real);
+      return true;
+    } catch {return false;}
+  }
   function load(file,provider) {
+    if((file.endsWith('.zst') || file.endsWith('.zstd')) && !hasZstd) {
+      skippedZstd=true;
+      return;
+    }
     try {
       const s=fs.statSync(file);
-      const stamp=s.size+':'+s.mtimeMs;
+      const stamp=provider+':'+s.size+':'+s.mtimeMs;
       active.add(file);
       if (cache.get(file)?.stamp!==stamp) {
-        const read=provider==='D'?dsh:['C','A'].includes(provider)?parse:readProject;
+        const read=provider==='D'?dsh
+          :['C','A'].includes(provider)?parse
+          :provider==='G'?parseGeminiCli
+          :provider==='O'?parseOpenCode
+          :provider==='R'?parseCline
+          :['W','Q','L'].includes(provider)?readProject
+          :parseGeneric;
         cache.set(file,{stamp,...read(file,provider)});
       }
       const log=cache.get(file);
       errors+=log.errors;
-      const other=sessions.get(log.id);
-      if (!other || other.events.length<log.events.length) sessions.set(log.id,log);
+      const sid=provider+':'+log.id;
+      const other=sessions.get(sid);
+      if (!other || other.events.length<log.events.length) sessions.set(sid,log);
     } catch {errors++;}
   }
   function list(dir) {
+    if(!fs.existsSync(dir))return [];
     try {return fs.readdirSync(dir,{withFileTypes:true});}
     catch {errors++;return [];}
   }
@@ -153,16 +340,25 @@ function scan(cutoff) {
       else if(item.isFile() && /\.jsonl(?:\.zst)?$/.test(item.name)) load(file,'C');
     }
   }
-  walk(path.join(codex,'sessions'));
-  const archive=path.join(codex,'archived_sessions');
-  if(fs.existsSync(archive)) walk(archive);
-  for(const item of list(ag)) {
-    if (!item.isDirectory()) continue;
-    const file=path.join(ag,item.name,'.system_generated','logs','transcript.jsonl');
-    if(fs.existsSync(file)) load(file,'A');
+  const codexBase=ov.C || process.env.CODEX_HOME || path.join(home,'.codex');
+  if(ov.C && !fs.existsSync(path.join(codexBase,'sessions')) && !fs.existsSync(path.join(codexBase,'archived_sessions'))) {
+    if(claimDir(codexBase)) walk(codexBase);
+  } else {
+    for(const sub of ['sessions','archived_sessions']) {
+      const d=path.join(codexBase,sub);
+      if(claimDir(d)) walk(d);
+    }
+  }
+  const agDirs=ov.A?[ov.A]:(process.env.ANTIGRAVITY_BRAIN_DIR?[process.env.ANTIGRAVITY_BRAIN_DIR]:[path.join(home,'.gemini','antigravity','brain')]);
+  for(const agDir of agDirs) {
+    if(!claimDir(agDir))continue;
+    for(const item of list(agDir)) {
+      if (!item.isDirectory()) continue;
+      const file=path.join(agDir,item.name,'.system_generated','logs','transcript.jsonl');
+      if(fs.existsSync(file)) load(file,'A');
+    }
   }
   function project(dir,provider) {
-    if(!fs.existsSync(dir))return;
     for(const item of list(dir)) {
       const file=path.join(dir,item.name);
       if(item.isDirectory() && !item.isSymbolicLink()) project(file,provider);
@@ -171,11 +367,51 @@ function scan(cutoff) {
         : item.name.endsWith('.jsonl'))) load(file,provider);
     }
   }
-  for(const [folder,provider] of [['.workbuddy/projects','W'],['.workbuddy-ai/projects','W'],
-    ['.dsh/sessions','D'],['.claude/projects','L'],['.qoder-cn/logs/sessions','Q'],
-    ['.qoder-cn/projects','Q'],['.qoder/logs/sessions','Q'],['.qoder/projects','Q']]) {
-    project(path.join(os.homedir(),folder),provider);
+  const projectDirs=[
+    [ov.W?[ov.W]:[path.join(home,'.workbuddy','projects'),path.join(home,'.workbuddy-ai','projects')],'W'],
+    [ov.D?[ov.D]:[path.join(home,'.dsh','sessions')],'D'],
+    [ov.L?[ov.L]:(process.env.CLAUDE_CONFIG_DIR?[path.join(process.env.CLAUDE_CONFIG_DIR,'projects')]:[path.join(home,'.claude','projects')]),'L'],
+    [ov.Q?[ov.Q]:[path.join(home,'.qoder-cn','logs','sessions'),path.join(home,'.qoder-cn','projects'),path.join(home,'.qoder','logs','sessions'),path.join(home,'.qoder','projects')],'Q']
+  ];
+  for(const [dirs,provider] of projectDirs) {
+    for(const dir of dirs) {
+      if(claimDir(dir)) project(dir,provider);
+    }
   }
+  // Gemini CLI (G)
+  function walkJson(dir,provider,matchFn) {
+    for(const item of list(dir)) {
+      const file=path.join(dir,item.name);
+      if(item.isDirectory() && !item.isSymbolicLink()) {
+        if(item.name==='node_modules' || item.name==='.git')continue;
+        walkJson(file,provider,matchFn);
+      } else if(item.isFile() && matchFn(item.name,file)) load(file,provider);
+    }
+  }
+  const geminiDir=ov.G || path.join(home,'.gemini','tmp');
+  if(claimDir(geminiDir)) {
+    walkJson(geminiDir,'G',(name,full)=>ov.G?name.endsWith('.json'):(name.startsWith('session-') && name.endsWith('.json') && full.includes(path.sep+'chats'+path.sep)));
+  }
+  // OpenCode (O)
+  const opencodeDirs=ov.O?[ov.O]:[path.join(home,'.local','share','opencode','storage','message'),path.join(appData,'opencode','storage','message')];
+  for(const dir of opencodeDirs) {
+    if(claimDir(dir)) walkJson(dir,'O',name=>name.endsWith('.json'));
+  }
+  // Cline / Roo Code (R)
+  const clineDirs=ov.R?[ov.R]:[
+    path.join(appData,'Code','User','globalStorage','saoudrizwan.claude-dev','tasks'),
+    path.join(appData,'Code','User','globalStorage','rooveterinaryinc.roo-cline','tasks'),
+    path.join(appData,'Cursor','User','globalStorage','saoudrizwan.claude-dev','tasks'),
+    path.join(appData,'Cursor','User','globalStorage','rooveterinaryinc.roo-cline','tasks')
+  ];
+  for(const dir of clineDirs) {
+    if(claimDir(dir)) walkJson(dir,'R',name=>name==='ui_messages.json');
+  }
+  // 自定义平台通用嗅探
+  for(const cp of customList) {
+    if(claimDir(cp.path)) walkJson(cp.path,cp.key,name=>/\.(?:jsonl|jsonl\.zst|json|log)$/.test(name));
+  }
+
   for(const f of cache.keys()) if(!active.has(f)) cache.delete(f);
   const owners=new Map();
   for(const log of sessions.values()) if(log.provider==='C') {
@@ -185,7 +421,6 @@ function scan(cutoff) {
       else if(owners.get(key)!==log.id) owners.set(key,'shared');
     }
   }
-  const files={A:0,C:0,W:0,D:0,Q:0,L:0};
   const best=new Map(), counted=new Set();
   for(const log of sessions.values()) for(const e of log.events) {
     if(e.key==null)continue;
@@ -194,7 +429,7 @@ function scan(cutoff) {
   }
   for(const log of sessions.values()) {
     const platform=log.provider;
-    files[platform]++;
+    files[platform]=(files[platform]||0)+1;
     let prev=null;
     for(const e of log.events) {
       if(e.key!=null) {
@@ -213,7 +448,7 @@ function scan(cutoff) {
       }
       const [input,hit,out,total,write]=v;
       if(!total && platform!=='Q') continue;
-      const time=/^\d{13}$/.test(e.time)?Number(e.time):Date.parse(e.time);
+      const time=parseTime(e.time,NaN);
       if(!Number.isFinite(time) || hit>input || Math.min(...v)<0) {errors++;continue;}
       if(cutoff && time>cutoff) continue;
       const hour=new Date(time+8*3600000).toISOString().slice(0,13);
@@ -230,7 +465,7 @@ function scan(cutoff) {
       } else if(model!=='codex-auto-review') g.missing+=total;
     }
   }
-  return {files,errors,rows:[...groups.values()]};
+  return {files,errors,zstd:hasZstd,skippedZstd,rows:[...groups.values()]};
 }
 if(process.argv[2]==='test') {
   const result=scan(Date.parse('2026-12-17T12:16:39.999Z'));

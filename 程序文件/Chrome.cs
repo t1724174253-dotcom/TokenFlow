@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using DrawIcon=System.Drawing.Icon;
 using System.Windows;
 using System.Windows.Controls;
@@ -10,6 +11,9 @@ using System.Windows.Shell;
 
 partial class Meter {
     readonly Border windowFrame=new Border {BorderThickness=new Thickness(1)};
+    bool dwmRounded;
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int attrValue,int attrSize);
     static Brush Grad(string top,string bottom,bool diagonal=false) {
         var c1=(Color)ColorConverter.ConvertFromString(top);
         var c2=(Color)ColorConverter.ConvertFromString(bottom);
@@ -66,7 +70,8 @@ partial class Meter {
  <Setter Property='Background' Value='#F2161F2D'/>
  <Setter Property='BorderBrush' Value='#425570'/>
  <Setter Property='BorderThickness' Value='1'/>
- <Setter Property='Foreground' Value='#F2F5F9'/>
+ <Setter Property='Foreground' Value='#CBD5E3'/>
+ <Setter Property='FontFamily' Value='Noto Sans SC, Segoe UI, Microsoft YaHei'/>
  <Setter Property='FontSize' Value='12'/>
  <Setter Property='Padding' Value='12,9'/>
  <Setter Property='Template'>
@@ -95,18 +100,24 @@ partial class Meter {
             CaptionHeight=54, ResizeBorderThickness=new Thickness(6),GlassFrameThickness=new Thickness(0),
             CornerRadius=new CornerRadius(0), UseAeroCaptionButtons=false
         });
+        SourceInitialized+=(s,e)=>{
+            try {
+                var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                int corner=2;
+                if(DwmSetWindowAttribute(hwnd,33,ref corner,sizeof(int))==0) {
+                    dwmRounded=true;
+                    int border=0x004C382B;
+                    DwmSetWindowAttribute(hwnd,34,ref border,sizeof(int));
+                    windowFrame.BorderThickness=new Thickness(0);
+                }
+            } catch {}
+        };
         var brand=new StackPanel {Orientation=Orientation.Horizontal,Height=34,VerticalAlignment=VerticalAlignment.Center};
         var logo=System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(trayIcon.Handle,Int32Rect.Empty,System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
-        var iconFrame=new Border {
-            Width=30,Height=30,CornerRadius=new CornerRadius(8),
-            Background=Grad("#22324A","#152031",true),
-            BorderBrush=ColorOf("#3D5372"),BorderThickness=new Thickness(1),
-            Margin=new Thickness(0,0,10,0),VerticalAlignment=VerticalAlignment.Center,
-            Child=new Image{Source=logo,Height=20,Width=20}
-        };
-        brand.Children.Add(iconFrame);
-        brand.Children.Add(Text("TokenFlow",19,ink,true));
+        brand.Children.Add(new Image{Source=logo,Height=26,Width=26,Margin=new Thickness(0,0,9,0),VerticalAlignment=VerticalAlignment.Center});
+        brand.Children.Add(Text("TokenFlow",19,soft,true));
         Put(head,0,brand);
+        Put(head,1,statusDots);
         var buttons=new StackPanel {Orientation=Orientation.Horizontal,Margin=new Thickness(14,0,0,0),VerticalAlignment=VerticalAlignment.Center};
         buttons.Children.Add(WindowButton("\uE921","最小化",()=>SystemCommands.MinimizeWindow(this)));
         var expand=WindowButton("\uE922","最大化",()=>{
@@ -115,7 +126,7 @@ partial class Meter {
         });
         StateChanged+=(s,e)=>{
             bool full=WindowState==WindowState.Maximized;
-            windowFrame.BorderThickness=new Thickness(full?0:1);
+            windowFrame.BorderThickness=new Thickness((full||dwmRounded)?0:1);
             shell.Margin=full?SystemParameters.WindowResizeBorderThickness:new Thickness(0);
             expand.Content=full?"\uE923":"\uE922";
             expand.ToolTip=full?"还原":"最大化";
@@ -126,7 +137,7 @@ partial class Meter {
         close.MouseEnter+=(s,e)=>{close.Background=ColorOf("#D9465C");close.Foreground=ColorOf("#FFFFFF");};
         close.MouseLeave+=(s,e)=>{close.Background=Brushes.Transparent;close.Foreground=ColorOf("#B6C3D8");};
         buttons.Children.Add(close);
-        Put(head,4,buttons);
+        Put(head,6,buttons);
         foreach(UIElement item in head.Children)
             if(item!=brand) WindowChrome.SetIsHitTestVisibleInChrome(item,true);
     }
@@ -147,42 +158,43 @@ partial class Meter {
         label.FontFamily=new FontFamily("Segoe MDL2 Assets");
         return label;
     }
+    void RefreshMenuChrome() {
+        if(custom!=null) custom.Background=owner==custom?ColorOf("#1F4A6E"):Brushes.Transparent;
+        if(settingsButton!=null) settingsButton.Background=owner==settingsButton?ColorOf("#1F4A6E"):Brushes.Transparent;
+    }
     Button MenuButton(string glyph,TextBlock label,Action open,string hint) {
-        var b=Btn("",open,9);
-        b.Margin=new Thickness(8,0,0,0);
+        var b=Btn("",open,17);
+        b.Margin=new Thickness(4,0,0,0);
         b.Height=34;
-        b.Padding=new Thickness(13,0,13,0);
-        b.Background=Grad("#222E41","#1A2434");
-        b.BorderBrush=ColorOf("#364761");
-        b.BorderThickness=new Thickness(1);
+        b.Padding=new Thickness(12,0,14,0);
+        b.Background=Brushes.Transparent;
+        b.BorderThickness=new Thickness(0);
         var row=new StackPanel{Orientation=Orientation.Horizontal};
         row.Children.Add(Symbol(glyph,14,mint));
-        label.Margin=new Thickness(9,0,11,0);
+        label.Margin=new Thickness(8,0,0,0);
         row.Children.Add(label);
-        row.Children.Add(Symbol("\uE70D",10,muted));
         b.Content=row;
-        b.MouseEnter+=(s,e)=>{b.Background=Grad("#2A3950","#202C40");b.BorderBrush=ColorOf("#4D6485");};
-        b.MouseLeave+=(s,e)=>{b.Background=Grad("#222E41","#1A2434");b.BorderBrush=ColorOf("#364761");};
+        b.MouseEnter+=(s,e)=>{if(owner!=b)b.Background=ColorOf("#232F42");};
+        b.MouseLeave+=(s,e)=>RefreshMenuChrome();
         System.Windows.Automation.AutomationProperties.SetName(b,hint);
         return b;
     }
     void SetupMenus(Grid head) {
-        periodLabel=Text("",13,ink,true);
+        periodLabel=Text("",13,soft,true);
         UpdatePeriod();
         custom=MenuButton("\uE787",periodLabel,()=>ToggleMenu(custom),"选择日期");
-        settingsButton=MenuButton("\uE713",Text("设置",13,ink,true),()=>ToggleMenu(settingsButton),"设置");
-        var refresh=Btn("",()=>{FetchRate(true);RefreshData();},9);
-        refresh.Content=Symbol("\uE72C",14,"#C6D3E6");
+        settingsButton=MenuButton("\uE713",Text("设置",13,soft,true),()=>ToggleMenu(settingsButton),"设置");
+        var refresh=Btn("",()=>{FetchRate(true);RefreshData();},17);
+        refresh.Content=Symbol("\uE72C",14,"#AEBBD0");
         refresh.Width=34;refresh.Height=34;refresh.Padding=new Thickness(0);
-        refresh.Margin=new Thickness(8,0,0,0);
-        refresh.Background=Grad("#222E41","#1A2434");
-        refresh.BorderBrush=ColorOf("#364761");
-        refresh.BorderThickness=new Thickness(1);
+        refresh.Margin=new Thickness(4,0,0,0);
+        refresh.Background=Brushes.Transparent;
+        refresh.BorderThickness=new Thickness(0);
         refresh.ToolTip="刷新用量和汇率";
-        refresh.MouseEnter+=(s,e)=>{refresh.Background=Grad("#2A3950","#202C40");refresh.BorderBrush=ColorOf("#4D6485");};
-        refresh.MouseLeave+=(s,e)=>{refresh.Background=Grad("#222E41","#1A2434");refresh.BorderBrush=ColorOf("#364761");};
+        refresh.MouseEnter+=(s,e)=>refresh.Background=ColorOf("#232F42");
+        refresh.MouseLeave+=(s,e)=>refresh.Background=Brushes.Transparent;
         System.Windows.Automation.AutomationProperties.SetName(refresh,"刷新用量和汇率");
-        Put(head,1,custom);Put(head,2,settingsButton);Put(head,3,refresh);
+        Put(head,3,custom);Put(head,4,settingsButton);Put(head,5,refresh);
         flyout=new Border {
             Background=ColorOf("#F4172131"),
             BorderBrush=Grad("#445875","#26354B"),
@@ -217,13 +229,14 @@ partial class Meter {
         if(owner==null)return;
         var previous=owner;owner=null;
         flyout.Visibility=Visibility.Collapsed;
+        RefreshMenuChrome();
         previous.Focus();
     }
     void Option(string label,string hint,Action action,bool active=false) {
-        var b=Tile("",()=>{DismissMenu();action();},false,active?"#1E3E44":"Transparent",ink,7);
+        var b=Tile("",()=>{DismissMenu();action();},false,active?"#1E3E44":"Transparent",soft,7);
         var row=Columns(1,0);
         row.Width=flyout.Width-34;
-        Put(row,0,Text(label,13,active?mint:ink,active));
+        Put(row,0,Text(label,13,active?mint:soft,active));
         Put(row,1,active?Symbol("\uE73E",13,mint):Text(hint,12,muted));
         b.Height=36;b.Margin=new Thickness(0,1,0,1);b.Content=row;
         System.Windows.Automation.AutomationProperties.SetName(b,label+" "+hint);
@@ -232,9 +245,10 @@ partial class Meter {
     void ToggleMenu(Button target) {
         if(owner==target){DismissMenu();return;}
         DismissMenu();owner=target;
+        RefreshMenuChrome();
         options.Children.Clear();
         bool dates=target==custom;
-        flyout.Width=dates?192:232;
+        flyout.Width=dates?192:248;
         if(dates) {
             for(int i=0;i<presets.Length;i++){
                 int index=i;
@@ -242,7 +256,8 @@ partial class Meter {
             }
             Option("自选日期","›",OpenPicker,scope==4);
         } else {
-            Option("显示平台",visible.Count+" / "+keys.Length+"    ›",EditPlatforms);
+            Option("显示平台",visible.Count+" / "+allPlatforms.Count+"    ›",EditPlatforms);
+            Option("数据目录与扩展","路径与自定义    ›",()=>EditPaths(false));
             Option("切换币种",cny?"CNY  ⇄  USD":"USD  ⇄  CNY",()=>{cny=!cny;DisplayReport();});
             Option("计价设置","汇率与单价    ›",Settings);
         }
@@ -253,10 +268,7 @@ partial class Meter {
         options.Children[dates?scope:0].Focus();
     }
     readonly DrawIcon trayIcon=DrawIcon.ExtractAssociatedIcon(typeof(Meter).Assembly.Location);
-    ScrollViewer MakeViewer() {
-        var viewer=new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Margin=new Thickness(0,0,-15,0)};
-        content.Margin=new Thickness(0,0,6,0);
+    static void ApplyDarkScrollBar(ScrollViewer viewer) {
         viewer.Resources[typeof(ScrollBar)]=System.Windows.Markup.XamlReader.Parse(@"
 <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>
  <Setter Property='Width' Value='12'/>
@@ -286,6 +298,12 @@ partial class Meter {
   </ControlTemplate>
  </Setter.Value></Setter>
 </Style>");
+    }
+    ScrollViewer MakeViewer() {
+        var viewer=new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Margin=new Thickness(0,0,-15,0)};
+        content.Margin=new Thickness(0,0,6,0);
+        ApplyDarkScrollBar(viewer);
         return viewer;
     }
 }

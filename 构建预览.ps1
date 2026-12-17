@@ -2,7 +2,8 @@
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $fx='C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
-    $node='C:\Program Files\nodejs\node.exe'
+    $nodeCmd=Get-Command node -ErrorAction SilentlyContinue
+    $node=if($nodeCmd){$nodeCmd.Source}else{'C:\Program Files\nodejs\node.exe'}
     & $node --check '程序文件\meter.cjs'
     if ($LASTEXITCODE -ne 0) { throw 'Node syntax check failed' }
     $dest=Join-Path $PSScriptRoot '预览版'
