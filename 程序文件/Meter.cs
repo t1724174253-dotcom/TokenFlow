@@ -5,6 +5,7 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Controls;
 using System.Windows.Threading;
@@ -32,18 +33,23 @@ class Totals {
             output+=r.output; missing+=r.missing; cost+=r.cost;
         }
     }
-    public string Rate { get {return raw+hit==0?"—":((double)hit/(raw+hit)).ToString("P1");} }
+    public double HitRatio { get {return raw+hit==0?0:(double)hit/(raw+hit);} }
+    public string Rate { get {return raw+hit==0?"—":HitRatio.ToString("P1");} }
 }
 partial class Meter : Window {
-    const string mint="#59E1C0", purple="#B4A0FF", ink="#F2F5F9", muted="#A5B1C5", card="#192332", bg="#101722";
+    const string mint="#59E1C0", purple="#B4A0FF", ink="#F2F5F9", muted="#9BA8BE", dim="#6E7E96", card="#162030", bg="#0B1018";
     readonly StackPanel content=new StackPanel();
     readonly TextBlock status=Text("",12,muted);
+    readonly TextBlock statusRight=Text("每 30 秒自动刷新",12,"#7C8B9E");
+    readonly Border statusDot=new Border {Width=7,Height=7,CornerRadius=new CornerRadius(4),Background=ColorOf(mint),Margin=new Thickness(0,0,8,0),VerticalAlignment=VerticalAlignment.Center};
 
     readonly Forms.NotifyIcon tray=new Forms.NotifyIcon();
     readonly DispatcherTimer timer=new DispatcherTimer();
     Process worker;
     Report report;
     int scope=3;
+    int sortCol=0;
+    bool sortAsc=false;
     bool busy,quit,cny,chartMoney;
     double fx;
     DateTime started;
@@ -55,6 +61,11 @@ partial class Meter : Window {
         return new TextBlock {Text=label, FontSize=size,Foreground=ColorOf(color),
             FontWeight=bold?FontWeights.SemiBold:FontWeights.Normal,VerticalAlignment=VerticalAlignment.Center,
             TextTrimming=TextTrimming.CharacterEllipsis};
+    }
+    static TextBlock NumText(string label,double size=13,string color=ink,bool bold=false) {
+        var tb=Text(label,size,color,bold);
+        Typography.SetNumeralAlignment(tb,FontNumeralAlignment.Tabular);
+        return tb;
     }
     static Grid Columns(params double[] widths) {
         var g=new Grid();
@@ -69,15 +80,35 @@ partial class Meter : Window {
         return new Border {Background=ColorOf(color),CornerRadius=new CornerRadius(12),
             Padding=new Thickness(padding),Child=child};
     }
-    static Button Btn(string title,Action action) {
-        var b=new Button {Content=title,Background=ColorOf("#273447"),Foreground=ColorOf(ink),
+    static Border Dot(string colorHex,double size=8) {
+        return new Border {Width=size,Height=size,CornerRadius=new CornerRadius(size/2.0),
+            Background=ColorOf(colorHex),VerticalAlignment=VerticalAlignment.Center};
+    }
+    static Button Btn(string title,Action action,int radius=8) {
+        var b=new Button {Content=title,Background=ColorOf("#243246"),Foreground=ColorOf(ink),
             BorderThickness=new Thickness(0),Padding=new Thickness(13,7,13,7),FontSize=13,
             Margin=new Thickness(4,0,0,0),Cursor=System.Windows.Input.Cursors.Hand};
         b.Template=(ControlTemplate)System.Windows.Markup.XamlReader.Parse(
-            "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Button'><Border CornerRadius='7' Background='{TemplateBinding Background}' Padding='{TemplateBinding Padding}'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border><ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter Property='Opacity' Value='0.75'/></Trigger></ControlTemplate.Triggers></ControlTemplate>");
+            "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Button'>" +
+            "<Border CornerRadius='"+radius+"' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' Padding='{TemplateBinding Padding}'>" +
+            "<ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border>" +
+            "<ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter Property='Opacity' Value='0.88'/></Trigger></ControlTemplate.Triggers></ControlTemplate>");
         b.Click+=(s,e)=>action();return b;
     }
     static string N(long n) {return n.ToString("N0");}
+    static string Compact(double n,bool isMoney,string sym) {
+        if(n<=0) return isMoney?sym+"0":"0";
+        if(isMoney) {
+            if(n>=1000) return sym+(n/1000.0).ToString("0.#")+"K";
+            if(n>=100) return sym+n.ToString("0");
+            if(n>=10) return sym+n.ToString("0.0");
+            return sym+n.ToString("0.00");
+        }
+        if(n>=1e9) return (n/1e9).ToString("0.##")+"B";
+        if(n>=1e6) return (n/1e6).ToString("0.##")+"M";
+        if(n>=1e3) return (n/1e3).ToString("0.#")+"K";
+        return ((long)n).ToString("N0");
+    }
     string Money(double value) {return cny && fx==0?"—":(cny?"¥":"$")+(value*(cny?fx:1)).ToString("N2");}
     static DateTime Now {get {return DateTime.UtcNow.AddHours(8);}}
     readonly string selectionPath=Path.Combine(Path.GetDirectoryName(typeof(Meter).Assembly.Location),"显示平台.txt");
@@ -91,7 +122,6 @@ partial class Meter : Window {
                 if(saved.Count!=0)visible=saved;
             }
         } catch(IOException) {} catch(UnauthorizedAccessException) {}
-
     }
     void SavePlatforms(HashSet<string> chosen) {
         if(chosen.Count==0)return;
@@ -114,40 +144,46 @@ partial class Meter : Window {
     }
     void EditPlatforms() {
         var chosen=new HashSet<string>(visible);
-        shade.Visibility=Visibility.Visible;
-        shell.Children[0].IsEnabled=false;
+        OpenModal(428);
         sheet.Children.Clear();
         var title=Columns(1,0);
-        Put(title,0,Text("显示平台",19,ink,true));
-        var cancel=Tile("×",ClosePicker,false,"Transparent",muted);
-        cancel.Width=32;cancel.FontSize=20;
+        Put(title,0,Text("显示平台",18,ink,true));
+        var cancel=Tile("×",ClosePicker,false,"Transparent",muted,8);
+        cancel.Width=30;cancel.Height=30;cancel.FontSize=18;
         Put(title,1,cancel);
         sheet.Children.Add(title);
-        var help=Text("首页、图表、费用和托盘用量只统计勾选的平台。",13,muted);
-        help.Margin=new Thickness(0,4,0,14);
+        var help=Text("首页、图表、费用和托盘用量只统计勾选的平台。",12,muted);
+        help.Margin=new Thickness(0,6,0,14);
         sheet.Children.Add(help);
         var buttons=new List<Button>();
         var summary=Text("",12,muted);
-        var save=Tile("保存",()=>SavePlatforms(chosen),true);
-        save.Width=84;save.Height=35;
-        var toggle=Tile("全选",()=>{},false,"Transparent",mint);
-        toggle.Width=78;
+        var save=Tile("保存",()=>SavePlatforms(chosen),true,"Transparent",bg,8);
+        save.Width=84;save.Height=34;
+        var toggle=Tile("全选",()=>{},false,"Transparent",mint,8);
+        toggle.Width=74;toggle.Height=34;
         Action update=()=>{
             for(int i=0;i<buttons.Count;i++) {
                 bool on=chosen.Contains(keys[i]);
                 var row=Columns(0,1,0);
-                row.Width=366;
-                var dot=Text("●",13,accents[i]);
+                row.Width=362;
+                var dot=Dot(accents[i],8);
                 dot.Margin=new Thickness(10,0,12,0);
                 Put(row,0,dot);Put(row,1,Text(names[i],14,on?ink:muted,true));
-                var check=Text(on?"✓":"",13,bg,true);
+                var check=Text(on?"✓":"",12,bg,true);
                 check.HorizontalAlignment=HorizontalAlignment.Center;
-                var mark=Box(check,on?mint:"#2C3A4E",0);
-                mark.Width=mark.Height=19;
-                mark.CornerRadius=new CornerRadius(5);
-                mark.Margin=new Thickness(0,0,10,0);
-                mark.BorderBrush=ColorOf(on?mint:"#677992");mark.BorderThickness=new Thickness(1);
-                Put(row,2,mark);buttons[i].Content=row;
+                var mark=new Border {
+                    Background=ColorOf(on?mint:"#243144"),
+                    CornerRadius=new CornerRadius(6),
+                    Width=20,Height=20,
+                    Margin=new Thickness(0,0,10,0),
+                    BorderBrush=ColorOf(on?mint:"#53657F"),
+                    BorderThickness=new Thickness(1),
+                    Child=check
+                };
+                Put(row,2,mark);
+                buttons[i].Background=ColorOf(on?"#1E2E42":"#172231");
+                buttons[i].BorderBrush=ColorOf(on?"#3B5770":"#27354A");
+                buttons[i].Content=row;
             }
             summary.Text=chosen.Count==0?"请至少选择一个平台":"已选择 "+chosen.Count+" 个平台";
             summary.Foreground=ColorOf(chosen.Count==0?"#FFBA78":muted);
@@ -159,38 +195,60 @@ partial class Meter : Window {
             var b=Tile("",()=>{
                 if(!chosen.Remove(key))chosen.Add(key);
                 update();
-            },false,"#223045");
-            b.Height=40;b.Margin=new Thickness(0,0,0,6);
+            },false,"#172231",ink,10);
+            b.Height=42;b.Margin=new Thickness(0,0,0,7);
+            b.BorderThickness=new Thickness(1);
+            buttons.Add(b);
             System.Windows.Automation.AutomationProperties.SetName(b,names[i]);
-            buttons.Add(b);sheet.Children.Add(b);
+            sheet.Children.Add(b);
         }
         toggle.Click+=(s,e)=>{
             if(chosen.Count==keys.Length)chosen.Clear();
             else chosen.UnionWith(keys);
             update();
         };
+        var sep=new Border{Height=1,Background=ColorOf("#29374B"),Margin=new Thickness(0,6,0,12)};
+        sheet.Children.Add(sep);
         var foot=Columns(1,0,0);
-        foot.Margin=new Thickness(0,10,0,0);
         Put(foot,0,summary);Put(foot,1,toggle);Put(foot,2,save);
         sheet.Children.Add(foot);
         update();cancel.Focus();
     }
-    void ShowMain() {Show(); WindowState=WindowState.Normal;Activate();RefreshData();}
+    void ShowMain() {
+        Show();
+        if(WindowState==WindowState.Minimized) WindowState=WindowState.Normal;
+        Topmost=true;
+        Activate();
+        Topmost=false;
+        Focus();
+        RefreshData();
+    }
     void ExitApp() {quit=true;Close();}
-    public Meter() {
+    readonly System.Threading.EventWaitHandle wakeEvent;
+    public Meter() : this(null) {}
+    public Meter(System.Threading.EventWaitHandle wake) {
+        wakeEvent=wake;
         Title="TokenFlow";
-        Background=ColorOf(bg);FontFamily=new FontFamily("Segoe UI, Microsoft YaHei UI");
-        Width=Math.Min(1120,SystemParameters.WorkArea.Width-24);
-        Height=Math.Min(870,SystemParameters.WorkArea.Height-28);
+        FontFamily=new FontFamily("Segoe UI, Microsoft YaHei UI");
+        Width=Math.Min(1140,SystemParameters.WorkArea.Width-24);
+        Height=Math.Min(880,SystemParameters.WorkArea.Height-28);
         MinWidth=800;MinHeight=540;WindowStartupLocation=WindowStartupLocation.CenterScreen;
+        SetupTheme();
         var dock=new DockPanel {Margin=new Thickness(24,18,24,12)};
-        Content=shell;
+        Content=windowFrame;
+        windowFrame.Child=shell;
         var head=Columns(1,0,0,0,0);
-        head.Margin=new Thickness(0,0,0,14);DockPanel.SetDock(head,Dock.Top);dock.Children.Add(head);
+        head.Margin=new Thickness(0,0,0,16);DockPanel.SetDock(head,Dock.Top);dock.Children.Add(head);
         SetupPicker(dock);
         SetupMenus(head);SetupHeader(head);LoadPlatforms();
-        status.Margin=new Thickness(0,10,0,0);DockPanel.SetDock(status,Dock.Bottom);dock.Children.Add(status);
-        dock.Children.Add(MakeViewer());        LoadRate();
+        var statusBar=Columns(0,1,0);
+        statusBar.Margin=new Thickness(0,10,0,0);
+        Put(statusBar,0,statusDot);
+        Put(statusBar,1,status);
+        Put(statusBar,2,statusRight);
+        DockPanel.SetDock(statusBar,Dock.Bottom);dock.Children.Add(statusBar);
+        dock.Children.Add(MakeViewer());
+        LoadRate();
         var menu=new Forms.ContextMenuStrip();
         menu.Items.Add("打开用量面板",null,(s,e)=>ShowMain());
         menu.Items.Add("立即刷新",null,(s,e)=>{FetchRate(true);RefreshData();});
@@ -199,9 +257,26 @@ partial class Meter : Window {
         tray.Text="TokenFlow";tray.ContextMenuStrip=menu;
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left) ShowMain();};
         timer.Interval=TimeSpan.FromSeconds(30);timer.Tick+=(s,e)=>RefreshData();
-        Loaded+=(s,e)=>{tray.Visible=true;timer.Start();RefreshData();};
+        Loaded+=(s,e)=>{
+            tray.Visible=true;timer.Start();RefreshData();
+            if(wakeEvent!=null) {
+                var listener=new System.Threading.Thread(()=>{
+                    try {
+                        while(!quit && wakeEvent.WaitOne()) {
+                            if(quit) break;
+                            Dispatcher.BeginInvoke(new Action(ShowMain));
+                        }
+                    } catch(ObjectDisposedException) {}
+                });
+                listener.IsBackground=true;
+                listener.Start();
+            }
+        };
         Closing+=(s,e)=>{if(!quit){e.Cancel=true;Hide();}};
-        Closed+=(s,e)=>{timer.Stop();tray.Visible=false;tray.Dispose();trayIcon.Dispose();StopWorker();};
+        Closed+=(s,e)=>{
+            quit=true;timer.Stop();tray.Visible=false;tray.Dispose();trayIcon.Dispose();StopWorker();
+            if(wakeEvent!=null){try{wakeEvent.Set();wakeEvent.Dispose();}catch{}}
+        };
     }
     string RateFile {get{return Path.Combine(Path.GetDirectoryName(typeof(Meter).Assembly.Location),"人民币行情.txt");}}
     DateTime quoteTime,nextFetch;
@@ -260,21 +335,92 @@ partial class Meter : Window {
         ShowRate();DisplayReport();
     }
     void Settings() {
-        var dialog=new Window {Title="计价设置",Owner=this,Width=510,SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,
-            WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=ColorOf(bg),FontFamily=FontFamily};
-        var body=new StackPanel {Margin=new Thickness(22)};dialog.Content=body;
+        OpenModal(520);
+        sheet.Children.Clear();
+        var title=Columns(1,0);
+        Put(title,0,Text("计价与汇率设置",18,ink,true));
+        var cancel=Tile("×",ClosePicker,false,"Transparent",muted,8);
+        cancel.Width=30;cancel.Height=30;cancel.FontSize=18;
+        Put(title,1,cancel);
+        sheet.Children.Add(title);
+
+        var rateCardContent=new StackPanel();
         var top=Columns(1,0);
-        Put(top,0,Text("美元兑人民币  ·  自动更新",16,ink,true));
-        Put(top,1,Btn("更新汇率",()=>FetchRate(true)));
-        body.Children.Add(top);
-        rateInfo=Text("",15,mint,true);
-        rateInfo.Margin=new Thickness(0,10,0,6);
-        body.Children.Add(rateInfo);ShowRate();
-        body.Children.Add(Text("新浪财经 · 在岸人民币 · 北京时间 · 每 5 分钟查询，行情可能延迟",12,muted));
-        body.Children.Add(Text("所有日期按最新报价折算，断网时沿用上次报价。",12,muted));
-        var note=Text("\n费用按标准 API 单价估算（美元 / 百万 Token），依次为普通输入、缓存读取、输出。\n\nGPT-6.3 / 6.2 Astra     8 / 0.4 / 40\nGPT-6.2 Sol                  2 / 0.1 / 10\nGemini 4 Hydrogen     1.5 / 0.075 / 7.5\nGemini 4 Neon             3 / 0.15 / 15\nGemini 4 Carbon          4 / 0.2 / 20\nDeepSeek Flash           0.15 / 0.003 / 0.6\nDeepSeek V4 Pro         0.66 / 0.022 / 1.98\nDeepSeek 北京时间周一至周五 9–12、14–18 时按两倍计。\n\n含 GPT 长上下文加价，按 30 分钟缓存写入估算。自动审核不计费。未定价模型只统计用量，工具费及订阅费另计。",13,muted);
-        note.TextWrapping=TextWrapping.Wrap;note.LineHeight=19;body.Children.Add(note);
-        dialog.ShowDialog();rateInfo=null;
+        Put(top,0,Text("美元兑人民币  ·  自动更新",14,ink,true));
+        var refreshBtn=Btn("更新汇率",()=>FetchRate(true),8);
+        refreshBtn.Background=ColorOf("#223045");
+        refreshBtn.BorderBrush=ColorOf("#364964");
+        refreshBtn.BorderThickness=new Thickness(1);
+        refreshBtn.Padding=new Thickness(12,5,12,5);
+        Put(top,1,refreshBtn);
+        rateCardContent.Children.Add(top);
+
+        rateInfo=NumText("",14,mint,true);
+        rateInfo.Margin=new Thickness(0,8,0,6);
+        rateCardContent.Children.Add(rateInfo);
+        ShowRate();
+        rateCardContent.Children.Add(Text("新浪财经 · 在岸人民币 · 北京时间 · 每 5 分钟查询，行情可能延迟",11,muted));
+        var rateNote2=Text("所有日期按最新报价折算，断网时沿用上次报价。",11,dim);
+        rateNote2.Margin=new Thickness(0,2,0,0);
+        rateCardContent.Children.Add(rateNote2);
+
+        var rateCard=new Border {
+            Background=ColorOf("#0F1724"),
+            BorderBrush=ColorOf("#26354A"),
+            BorderThickness=new Thickness(1),
+            CornerRadius=new CornerRadius(12),
+            Padding=new Thickness(13),
+            Margin=new Thickness(0,10,0,12),
+            Child=rateCardContent
+        };
+        sheet.Children.Add(rateCard);
+
+        var priceTitle=Columns(1,0);
+        priceTitle.Margin=new Thickness(0,0,0,6);
+        Put(priceTitle,0,Text("标准 API 参考单价",14,ink,true));
+        Put(priceTitle,1,Text("单位：美元 / 百万 Token",11,muted));
+        sheet.Children.Add(priceTitle);
+
+        var priceRows=new StackPanel();
+        Action<string[],bool> addPriceRow=(cols,isHeader)=>{
+            var g=Columns(1.7,.8,.8,.8);
+            g.Margin=new Thickness(12,isHeader?7:5,12,isHeader?7:5);
+            for(int i=0;i<4;i++) {
+                var tb=isHeader?Text(cols[i],11,muted,true):NumText(cols[i],12,i==0?ink:muted,i==0);
+                tb.TextAlignment=i==0?TextAlignment.Left:TextAlignment.Right;
+                Put(g,i,tb);
+            }
+            if(isHeader) {
+                priceRows.Children.Add(new Border{Background=ColorOf("#141F2F"),CornerRadius=new CornerRadius(8,8,0,0),Child=g});
+            } else {
+                priceRows.Children.Add(new Border{Height=1,Background=ColorOf("#1C283B")});
+                priceRows.Children.Add(g);
+            }
+        };
+        addPriceRow(new[]{"模型","普通输入","缓存读取","输出"},true);
+        addPriceRow(new[]{"GPT-6.3 / 6.2 Astra","8","0.4","40"},false);
+        addPriceRow(new[]{"GPT-6.2 Sol","2","0.1","10"},false);
+        addPriceRow(new[]{"Gemini 4 Hydrogen","1.5","0.075","7.5"},false);
+        addPriceRow(new[]{"Gemini 4 Neon","3","0.15","15"},false);
+        addPriceRow(new[]{"Gemini 4 Carbon","4","0.2","20"},false);
+        addPriceRow(new[]{"DeepSeek Flash","0.15","0.003","0.6"},false);
+        addPriceRow(new[]{"DeepSeek V4 Pro","0.66","0.022","1.98"},false);
+
+        var priceBox=new Border {
+            Background=ColorOf("#0F1724"),
+            BorderBrush=ColorOf("#26354A"),
+            BorderThickness=new Thickness(1),
+            CornerRadius=new CornerRadius(12),
+            Child=priceRows
+        };
+        sheet.Children.Add(priceBox);
+
+        var note=Text("DeepSeek 北京时间周一至周五 9–12、14–18 时按两倍计。含 GPT 长上下文加价，按 30 分钟缓存写入估算。自动审核不计费；未定价模型只统计用量，工具费及订阅费另计。",11.5,muted);
+        note.TextWrapping=TextWrapping.Wrap;
+        note.LineHeight=18;
+        note.Margin=new Thickness(0,12,0,0);
+        sheet.Children.Add(note);
+        cancel.Focus();
     }
     void StopWorker() {
         if(worker==null)return;
@@ -300,7 +446,11 @@ partial class Meter : Window {
                     Dispatcher.BeginInvoke(new Action(()=>{
                         if(worker!=proc || quit)return;
                         busy=false;
-                        if(data==null){status.Text="读取失败，请检查日志权限后刷新。";return;}
+                        if(data==null){
+                            statusDot.Background=ColorOf("#FFBA78");
+                            status.Text="读取失败，请检查日志权限后刷新";
+                            return;
+                        }
                         report=data;
                         lastUpdate=Now;
                         DisplayReport();
@@ -308,9 +458,15 @@ partial class Meter : Window {
                 };
                 proc.BeginOutputReadLine();proc.BeginErrorReadLine();
             }
-            started=DateTime.UtcNow;busy=true;status.Text="正在读取本地用量…";
+            started=DateTime.UtcNow;busy=true;
+            statusDot.Background=ColorOf("#78B7FF");
+            status.Text="正在扫描本地日志…";
             worker.StandardInput.WriteLine("scan");worker.StandardInput.Flush();
-        } catch(Exception err) {busy=false;status.Text="读取失败  ·  "+err.Message;}
+        } catch(Exception err) {
+            busy=false;
+            statusDot.Background=ColorOf("#FFBA78");
+            status.Text="读取失败  ·  "+err.Message;
+        }
     }
 
     static readonly string[] keys={"C","A","W","D","Q","L"};
@@ -321,56 +477,145 @@ partial class Meter : Window {
         if(t.total==0)return "—";
         return t.missing==t.total?"未定价":money(t.cost)+(t.missing>0?" *":"");
     }
-    Border Platform(int index,Totals t) {
+    object PlatformTooltip(int index,Totals t,double share,bool counted) {
+        var tip=new StackPanel{MinWidth=190};
+        var head=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,0,0,6)};
+        var dot=Dot(accents[index],8);dot.Margin=new Thickness(0,0,7,0);
+        head.Children.Add(dot);
+        head.Children.Add(Text(names[index],13,ink,true));
+        tip.Children.Add(head);
+        Action<string,string> row=(k,v)=>{
+            var g=Columns(1,0);g.Margin=new Thickness(0,2,0,2);
+            Put(g,0,Text(k,11.5,muted));
+            var val=NumText(v,11.5,ink,true);val.Margin=new Thickness(16,0,0,0);
+            Put(g,1,val);
+            tip.Children.Add(g);
+        };
+        row("扫描日志",report.files[keys[index]]+" 份");
+        if(counted) {
+            row("非缓存输入",N(t.raw));
+            row("缓存读取",N(t.hit));
+            row("输出 Token",N(t.output));
+            if(t.missing>0)row("未定价",N(t.missing));
+            if(share>0)row("当前占比",share.ToString("P1"));
+        } else if(t.calls>0) {
+            row("响应次数",N(t.calls)+" 次");
+        }
+        var hint=Text(filter==index?"点击恢复已选平台":"点击单独筛选此平台",11,mint);
+        hint.Margin=new Thickness(0,6,0,0);
+        tip.Children.Add(hint);
+        return tip;
+    }
+    Border Platform(int index,Totals t,long grandTotal,bool onlyCalls) {
         string label=names[index], accent=accents[index];
         bool counted=t.total>0;
         bool noUsage=!counted && t.calls>0;
+        bool selected=filter==index;
+        double share=grandTotal>0?(onlyCalls?(double)t.calls/grandTotal:(double)t.total/grandTotal):0;
+
         var body=new StackPanel();
-        var title=Columns(1,0);
-        Put(title,0,Text("●  "+label,14,accent,true));
-        Put(title,1,Text(Price(t,Money),13,ink,true));
+        var title=Columns(0,1,0);
+        var dot=Dot(accent,8);dot.Margin=new Thickness(0,0,8,0);
+        Put(title,0,dot);
+        Put(title,1,Text(label,13.5,ink,true));
+        if(counted && t.missing==t.total) {
+            Put(title,2,Pill("未定价","#2E271A","#FFBA78","#4B3D24",10.5));
+        } else {
+            Put(title,2,NumText(Price(t,Money),13,counted?ink:dim,true));
+        }
         body.Children.Add(title);
-        string amount=counted?N(t.total):noUsage?N(t.calls)+" 次响应":"暂无记录";
-        var number=Text(amount,21,ink,true);
-        number.Margin=new Thickness(0,4,0,3);
+
+        string amount=counted?N(t.total):noUsage?N(t.calls)+" 次":"暂无记录";
+        var number=NumText(amount,22,counted||noUsage?ink:dim,true);
+        number.Margin=new Thickness(0,8,0,6);
         body.Children.Add(number);
-        string caption=counted?"缓存命中  "+t.Rate+"    /    输出  "+N(t.output):
-            noUsage?"日志未提供有效 Token 数":"所选时段无用量数据";
-        body.Children.Add(Text(caption,11,muted));
-        var frame=Box(body,filter==index?"#24374A":card,13);
-        frame.BorderThickness=new Thickness(1);
-        frame.BorderBrush=ColorOf(filter==index?accent:"#283548");
-        frame.Margin=new Thickness(4);
-        frame.Cursor=System.Windows.Input.Cursors.Hand;
-        frame.ToolTip=label+"  ·  "+report.files[keys[index]]+" 份日志"+
-            (counted?"\n非缓存输入  "+N(t.raw)+"\n缓存读取  "+N(t.hit)+"\n未定价  "+N(t.missing):"")+
-            (filter==index?"\n点击恢复已选平台":"\n点击单独查看");
+
+        if(counted) {
+            var sub=Columns(1,0);
+            var hitWrap=new StackPanel{Orientation=Orientation.Horizontal};
+            hitWrap.Children.Add(Text("命中 ",11,muted));
+            hitWrap.Children.Add(NumText(t.Rate,11,t.HitRatio>=0.7?mint:ink,true));
+            var outWrap=new StackPanel{Orientation=Orientation.Horizontal};
+            outWrap.Children.Add(Text("输出 ",11,muted));
+            outWrap.Children.Add(NumText(N(t.output),11,ink));
+            Put(sub,0,hitWrap);Put(sub,1,outWrap);
+            body.Children.Add(sub);
+        } else {
+            body.Children.Add(Text(noUsage?"日志未提供有效 Token 数":"所选时段无用量数据",11,dim));
+        }
+
+        var foot=Columns(1,0);
+        foot.Margin=new Thickness(0,10,0,0);
+        var track=new Grid{Height=3,VerticalAlignment=VerticalAlignment.Center};
+        track.Children.Add(new Border{Background=ColorOf("#202C3E"),CornerRadius=new CornerRadius(2)});
+        double fillRatio=share>0?Math.Max(0.02,Math.Min(1.0,share)):0;
+        if(fillRatio>0) {
+            var barGrid=Columns(fillRatio,Math.Max(0,1-fillRatio));
+            var bar=new Border{Background=ColorOf(accent),CornerRadius=new CornerRadius(2)};
+            Put(barGrid,0,bar);
+            track.Children.Add(barGrid);
+        }
+        Put(foot,0,track);
+        var shareLabel=NumText(share>0?share.ToString("P1"):"—",10.5,share>0?muted:dim);
+        shareLabel.Margin=new Thickness(10,0,0,0);
+        Put(foot,1,shareLabel);
+        body.Children.Add(foot);
+
+        var frame=new Border {
+            Background=selected?Grad("#203347","#172536"):Grad("#182232","#121A27"),
+            BorderBrush=selected?ColorOf(accent):Grad("#33445E","#1E2A3C"),
+            BorderThickness=new Thickness(selected?1.5:1),
+            CornerRadius=new CornerRadius(14),
+            Padding=new Thickness(15,13,15,13),
+            Margin=new Thickness(5),
+            Cursor=System.Windows.Input.Cursors.Hand,
+            Child=body
+        };
+        frame.ToolTip=PlatformTooltip(index,t,share,counted);
+        ToolTipService.SetInitialShowDelay(frame,180);
         frame.MouseLeftButtonUp+=(s,e)=>{filter=filter==index?-1:index;DisplayReport();};
-        frame.MouseEnter+=(s,e)=>frame.BorderBrush=ColorOf(accent);
-        frame.MouseLeave+=(s,e)=>frame.BorderBrush=ColorOf(filter==index?accent:"#283548");
+        frame.MouseEnter+=(s,e)=>{frame.BorderBrush=ColorOf(accent);if(!selected)frame.Background=Grad("#1D2A3D","#151F2E");};
+        frame.MouseLeave+=(s,e)=>{
+            frame.BorderBrush=selected?ColorOf(accent):Grad("#33445E","#1E2A3C");
+            if(!selected)frame.Background=Grad("#182232","#121A27");
+        };
         return frame;
     }
     bool OnlyQoder() {return filter==4 || (filter<0 && visible.SetEquals(new[]{"Q"}));}
+    object ChartTooltip(string title,double[] vals,double total,bool responses,bool money) {
+        var tip=new StackPanel{MinWidth=170};
+        var head=Text(title,12.5,ink,true);head.Margin=new Thickness(0,0,0,6);
+        tip.Children.Add(head);
+        Func<double,string> fmt=x=>money?Money(x):N((long)x)+(responses?" 次":"");
+        for(int k=0;k<keys.Length;k++) {
+            if(vals[k]<=0)continue;
+            var g=Columns(0,1,0);g.Margin=new Thickness(0,2,0,2);
+            var dot=Dot(accents[k],7);dot.Margin=new Thickness(0,0,7,0);
+            Put(g,0,dot);
+            Put(g,1,Text(names[k],11.5,muted));
+            var v=NumText(fmt(vals[k]),11.5,ink,true);v.Margin=new Thickness(16,0,0,0);
+            Put(g,2,v);
+            tip.Children.Add(g);
+        }
+        tip.Children.Add(new Border{Height=1,Background=ColorOf("#2A394E"),Margin=new Thickness(0,6,0,5)});
+        var sumRow=Columns(1,0);
+        Put(sumRow,0,Text("合计",12,muted,true));
+        var sumVal=NumText(fmt(total),12,mint,true);sumVal.Margin=new Thickness(16,0,0,0);
+        Put(sumRow,1,sumVal);
+        tip.Children.Add(sumRow);
+        return tip;
+    }
     Border Chart(List<Row> rows,DateTime from,DateTime today) {
-        var box=new StackPanel();var top=Columns(1,0,0);
+        var box=new StackPanel();
+        var top=Columns(0,0,1,0);
         bool monthly=scope==4 && selectedMode==2;
         bool hourly=scope==0 || (scope==4 && !monthly && (selectedMode==0 || (selectedMode==3 && from==today)));
         int days=(today-from).Days+1;
         int span=Math.Max(1,(int)Math.Ceiling(days/40.0));
         int count=monthly?today.Month:(hourly?24:(days+span-1)/span);
-        Put(top,0,Text(monthly?"每月趋势":hourly?"每小时用量":(span==1?"每日趋势":span+" 天汇总趋势"),16,ink,true));
         bool responses=OnlyQoder() && !rows.Any(r=>r.total>0);
         bool money=chartMoney && !responses;
-        var legend=new StackPanel {Orientation=Orientation.Horizontal,Margin=new Thickness(0,0,16,0)};
-        for(int k=0;k<keys.Length;k++) {
-            if(!visible.Contains(keys[k]) || (filter>=0 && filter!=k))continue;
-            if(!responses && !rows.Any(r=>r.platform==keys[k] && r.total>0))continue;
-            legend.Children.Add(Text("● "+names[k]+"   ",11,accents[k]));
-        }
-        Put(top,1,legend);
-        if(responses)Put(top,2,Text("模型响应次数",13,muted));
-        else Put(top,2,Btn(money?"API 费用  ⇄":"Token  ⇄",()=>{chartMoney=!chartMoney;DisplayReport();}));
-        box.Children.Add(top);
+
         var data=new double[count,keys.Length];
         foreach(var r in rows) {
             var time=DateTime.ParseExact(r.hour,"yyyy-MM-dd'T'HH",System.Globalization.CultureInfo.InvariantCulture);
@@ -379,49 +624,149 @@ partial class Meter : Window {
         }
         Func<int,double> sumAt=i=>Enumerable.Range(0,keys.Length).Sum(k=>data[i,k]);
         double peak=Enumerable.Range(0,count).Max(sumAt);
-        var plot=new Grid {Margin=new Thickness(0,10,0,0)};
+
+        Put(top,0,Text(monthly?"每月趋势":hourly?"每小时用量":(span==1?"每日趋势":span+" 天汇总趋势"),15.5,ink,true));
+        var peakBadge=Pill("峰值 "+(money?Money(peak):Compact(peak,false,"")+(responses?" 次":" Token")),"#121C2A",muted,"#26364D",11);
+        peakBadge.Margin=new Thickness(10,0,0,0);
+        Put(top,1,peakBadge);
+
+        var legend=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,14,0)};
+        for(int k=0;k<keys.Length;k++) {
+            if(!visible.Contains(keys[k]) || (filter>=0 && filter!=k))continue;
+            if(!responses && !rows.Any(r=>r.platform==keys[k] && r.total>0))continue;
+            var item=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(10,0,0,0)};
+            var dot=Dot(accents[k],7);dot.Margin=new Thickness(0,0,5,0);
+            item.Children.Add(dot);
+            item.Children.Add(Text(names[k],11,muted));
+            legend.Children.Add(item);
+        }
+        Put(top,2,legend);
+
+        if(responses) {
+            Put(top,3,Pill("模型响应次数","#121C2A",muted,"#26364D",11));
+        } else {
+            var segGrid=new StackPanel{Orientation=Orientation.Horizontal};
+            Func<string,bool,Action,Button> segBtn=(lbl,active,act)=>{
+                var b=Tile(lbl,act,false,active?"#273951":"Transparent",active?ink:muted,6);
+                b.Height=26;b.Padding=new Thickness(11,0,11,0);b.FontSize=11.5;
+                b.FontWeight=active?FontWeights.SemiBold:FontWeights.Normal;
+                if(active){b.BorderBrush=ColorOf("#3D5473");b.BorderThickness=new Thickness(1);}
+                return b;
+            };
+            segGrid.Children.Add(segBtn("Token",!money,()=>{if(chartMoney){chartMoney=false;DisplayReport();}}));
+            segGrid.Children.Add(segBtn("费用",money,()=>{if(!chartMoney){chartMoney=true;DisplayReport();}}));
+            var seg=new Border {
+                Background=ColorOf("#0D141F"),
+                BorderBrush=ColorOf("#243247"),
+                BorderThickness=new Thickness(1),
+                CornerRadius=new CornerRadius(8),
+                Padding=new Thickness(2),
+                Child=segGrid
+            };
+            Put(top,3,seg);
+        }
+        box.Children.Add(top);
+
+        var chartArea=Columns(1,0);
+        chartArea.Margin=new Thickness(0,14,0,0);
+        var plotLayer=new Grid{Height=136};
+
+        var guides=new Grid{IsHitTestVisible=false};
+        guides.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+        guides.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+        var topGuide=new Border{Height=1,Background=ColorOf("#1E2B3E"),VerticalAlignment=VerticalAlignment.Top};
+        var midGuide=new Border{Height=1,Background=ColorOf("#1E2B3E"),VerticalAlignment=VerticalAlignment.Top};
+        var baseLine=new Border{Height=1,Background=ColorOf("#364862"),VerticalAlignment=VerticalAlignment.Bottom};
+        Grid.SetRow(topGuide,0);Grid.SetRow(midGuide,1);Grid.SetRow(baseLine,1);
+        guides.Children.Add(topGuide);guides.Children.Add(midGuide);guides.Children.Add(baseLine);
+        plotLayer.Children.Add(guides);
+
+        var plot=new Grid();
         int stride=monthly?1:Math.Max(1,(int)Math.Ceiling(count/10.0));
         for(int i=0;i<count;i++) {
             plot.ColumnDefinitions.Add(new ColumnDefinition());
-            var col=new StackPanel {Background=Brushes.Transparent};
             var date=from.AddDays(hourly?0:i*span);
             string label=hourly?i.ToString("00")+"时":date.ToString("MM/dd");
             string title=monthly?from.AddMonths(i).ToString("yyyy 年 M 月"):hourly?label:date.ToString("yyyy/MM/dd")+(span>1?" – "+from.AddDays(Math.Min(days-1,(i+1)*span-1)).ToString("MM/dd"):"");
-            Func<double,string> fmt=x=>money?Money(x):N((long)x);
-            col.ToolTip=title+String.Concat(Enumerable.Range(0,keys.Length).Where(k=>data[i,k]>0)
-                .Select(k=>"\n"+names[k]+"   "+fmt(data[i,k])))+"\n合计   "+fmt(sumAt(i));
-            ToolTipService.SetInitialShowDelay(col,80);
-            var holder=new Grid {Height=116,Margin=new Thickness(2,0,2,2),MaxWidth=56};
-            var stack=new StackPanel {VerticalAlignment=VerticalAlignment.Bottom};
+            var colVals=new double[keys.Length];
+            for(int k=0;k<keys.Length;k++) colVals[k]=data[i,k];
+            double totalAt=sumAt(i);
+
+            var hover=new Border{
+                Background=Brushes.Transparent,
+                CornerRadius=new CornerRadius(6),
+                Margin=new Thickness(1,0,1,0),
+                Padding=new Thickness(2,0,2,0)
+            };
+            hover.ToolTip=ChartTooltip(title,colVals,totalAt,responses,money);
+            ToolTipService.SetInitialShowDelay(hover,70);
+            hover.MouseEnter+=(s,e)=>hover.Background=ColorOf("#14FFFFFF");
+            hover.MouseLeave+=(s,e)=>hover.Background=Brushes.Transparent;
+
+            var holder=new Grid{VerticalAlignment=VerticalAlignment.Bottom,MaxWidth=46};
+            var stack=new StackPanel{VerticalAlignment=VerticalAlignment.Bottom};
+            int topK=-1;
             for(int k=keys.Length-1;k>=0;k--) {
-                stack.Children.Add(new Border{Background=ColorOf(accents[k]),Height=peak>0?data[i,k]*110/peak:0,
-                    CornerRadius=new CornerRadius(2)});
+                if(data[i,k]>0){topK=k;break;}
             }
-            holder.Children.Add(stack);holder.Children.Add(new Border {Height=1,Background=ColorOf("#445065"),VerticalAlignment=VerticalAlignment.Bottom});
-            col.Children.Add(holder);
-            Put(plot,i,col);
+            for(int k=keys.Length-1;k>=0;k--) {
+                if(data[i,k]<=0)continue;
+                double h=peak>0?Math.Max(2,data[i,k]*124/peak):0;
+                bool isTop=k==topK;
+                var segBar=new Border{
+                    Background=ColorOf(accents[k]),
+                    Height=h,
+                    Margin=new Thickness(0,isTop?0:1,0,0),
+                    CornerRadius=isTop?new CornerRadius(4,4,1,1):new CornerRadius(1)
+                };
+                stack.Children.Add(segBar);
+            }
+            holder.Children.Add(stack);
+            hover.Child=holder;
+            Put(plot,i,hover);
         }
-        box.Children.Add(plot);
-        var axis=new Grid {Height=20};
+        plotLayer.Children.Add(plot);
+        Put(chartArea,0,plotLayer);
+
+        string sym=cny?"¥":"$";
+        var yAxis=new Grid{Width=50,Margin=new Thickness(8,0,0,0)};
+        var yTop=NumText(peak>0?Compact(peak,money,sym):"—",10.5,dim);
+        yTop.VerticalAlignment=VerticalAlignment.Top;yTop.HorizontalAlignment=HorizontalAlignment.Right;
+        var yMid=NumText(peak>0?Compact(peak/2.0,money,sym):"",10.5,dim);
+        yMid.VerticalAlignment=VerticalAlignment.Center;yMid.HorizontalAlignment=HorizontalAlignment.Right;
+        var yBot=NumText(money?sym+"0":"0",10.5,dim);
+        yBot.VerticalAlignment=VerticalAlignment.Bottom;yBot.HorizontalAlignment=HorizontalAlignment.Right;
+        yAxis.Children.Add(yTop);yAxis.Children.Add(yMid);yAxis.Children.Add(yBot);
+        Put(chartArea,1,yAxis);
+        box.Children.Add(chartArea);
+
+        var axisWrap=Columns(1,0);
+        axisWrap.Margin=new Thickness(0,6,0,0);
+        var axis=new Grid {Height=18};
         for(int i=0;i<count;i+=stride) {
             axis.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(Math.Min(stride,count-i),GridUnitType.Star)});
-            var tick=Text(monthly?(i+1)+"月":hourly?i.ToString("00")+"时":from.AddDays(i*span).ToString("MM/dd"),11,muted);
+            var tick=NumText(monthly?(i+1)+"月":hourly?i.ToString("00")+"时":from.AddDays(i*span).ToString("MM/dd"),10.5,dim);
             if(stride==1) tick.HorizontalAlignment=HorizontalAlignment.Center;
             if(count-i>=stride || count<12) Put(axis,i/stride,tick);
         }
-        box.Children.Add(axis);
-        var footer=Text("峰值  "+(money?Money(peak):N((long)peak)+(responses?" 次":" Token"))+"     ·     悬停查看明细",11,muted);
-        box.Children.Add(footer);
-        return Box(box,card,15);
+        Put(axisWrap,0,axis);
+        Put(axisWrap,1,new Border{Width=58});
+        box.Children.Add(axisWrap);
+        return GlassCard(box,18,14,false);
     }
-    void AddBlock(FrameworkElement el) {el.Margin=new Thickness(0,0,0,12);content.Children.Add(el);}
+    void AddBlock(FrameworkElement el) {el.Margin=new Thickness(0,0,0,14);content.Children.Add(el);}
     void DisplayReport() {
         UpdatePeriod();if(report==null)return;
         double scroll=((ScrollViewer)content.Parent).VerticalOffset;
         content.Children.Clear();
         var today=Now.Date;
         var included=report.rows.Where(r=>visible.Contains(r.platform)).ToList();
-        status.Text=String.Format("北京时间 {0:MM-dd HH:mm:ss}    ·    每 30 秒刷新    ·    已选平台 {1} 份日志    ·    {2}    ·    单击卡片查看明细，再次点击恢复汇总",lastUpdate,visible.Sum(k=>report.files[k]),report.errors==0?"读取正常":report.errors+" 项读取异常");
+
+        statusDot.Background=ColorOf(report.errors==0?mint:"#FFBA78");
+        status.Text=String.Format("已同步 · 北京时间 {0:MM-dd HH:mm:ss}  ·  {1} 份日志",lastUpdate,visible.Sum(k=>report.files[k]));
+        statusRight.Text=report.errors==0?"读取正常  ·  每 30 秒刷新":report.errors+" 项读取异常  ·  每 30 秒刷新";
+        statusRight.Foreground=ColorOf(report.errors==0?"#7C8B9E":"#FFBA78");
+
         var earliest=included.Count==0?today:DateTime.ParseExact(included.Min(r=>r.hour).Substring(0,10),"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
         DateTime from,through;
         Period(today,earliest,out from,out through);
@@ -431,46 +776,207 @@ partial class Meter : Window {
         var full=rows;
         if(filter>=0) rows=full.Where(r=>r.platform==keys[filter]).ToList();
         var all=new Totals(rows);
+        var fullTotals=new Totals(full);
         bool onlyCalls=OnlyQoder() && all.total==0;
-        var sum=Columns(1.6,1,1);
-        string[] labels={(onlyCalls?"响应次数":filter>=0?names[filter]:"总 Token")+"  ·  "+range,"API 等价费用"+(cny?"  ·  ¥ "+RateLabel():"  ·  USD"),"未定价 Token"};
-        string[] values={onlyCalls?N(all.calls):N(all.total),Price(all,Money),onlyCalls?"—":N(all.missing)};
-        for(int i=0;i<3;i++) {
-            var part=new StackPanel();
-            part.Children.Add(Text(labels[i],12,muted));part.Children.Add(Text(values[i],25,i==1?mint:ink,true));
-            Put(sum,i,part);
+
+        // Hero 汇总卡片
+        var heroGrid=new Grid();
+        var glowBrush=new RadialGradientBrush((Color)ColorConverter.ConvertFromString("#2459E1C0"),(Color)ColorConverter.ConvertFromString("#0059E1C0"));
+        glowBrush.GradientOrigin=new Point(0.08,0.12);
+        glowBrush.Center=new Point(0.08,0.12);
+        glowBrush.RadiusX=0.55;glowBrush.RadiusY=0.95;
+        glowBrush.Freeze();
+        heroGrid.Children.Add(new Border{Background=glowBrush,CornerRadius=new CornerRadius(15),IsHitTestVisible=false});
+
+        var sum=Columns(1.65,0,1.15,0,.95);
+        sum.Margin=new Thickness(22,19,22,19);
+
+        // 列 1: 总量
+        var c1=new StackPanel();
+        var c1Top=new StackPanel{Orientation=Orientation.Horizontal};
+        c1Top.Children.Add(Text(onlyCalls?"响应次数":filter>=0?names[filter]+" 用量":"总 Token",12.5,muted,true));
+        var rangePill=Pill(range,"#121C2A","#9BA8BE","#27374D",10.5);
+        rangePill.Margin=new Thickness(8,0,0,0);
+        c1Top.Children.Add(rangePill);
+        if(filter>=0) {
+            var clearBtn=Pill("筛选中 · 恢复 ×","#18383C",mint,"#2E6C64",10.5);
+            clearBtn.Margin=new Thickness(6,0,0,0);
+            clearBtn.Cursor=System.Windows.Input.Cursors.Hand;
+            clearBtn.MouseLeftButtonUp+=(s,e)=>{filter=-1;DisplayReport();};
+            c1Top.Children.Add(clearBtn);
         }
-        AddBlock(Box(sum,"#202E41",16));
+        c1.Children.Add(c1Top);
+        var c1Val=NumText(onlyCalls?N(all.calls):N(all.total),29,ink,true);
+        c1Val.Margin=new Thickness(0,6,0,6);
+        c1.Children.Add(c1Val);
+        string c1Sub=onlyCalls?"日志未提供有效 Token 数":
+            String.Format("非缓存 {0}  ·  命中 {1}  ·  输出 {2}",Compact(all.raw,false,""),all.Rate,Compact(all.output,false,""));
+        c1.Children.Add(Text(c1Sub,11.5,muted));
+        Put(sum,0,c1);
+
+        Put(sum,1,new Border{Width=1,Background=ColorOf("#253449"),Margin=new Thickness(18,4,18,4)});
+
+        // 列 2: API 等价费用
+        var c2=new StackPanel();
+        var c2Top=new StackPanel{Orientation=Orientation.Horizontal};
+        c2Top.Children.Add(Text("API 等价费用",12.5,muted,true));
+        var curPill=Pill(cny?"CNY ⇄":"USD ⇄","#142530",mint,"#2B4D54",10.5);
+        curPill.Margin=new Thickness(8,0,0,0);
+        curPill.Cursor=System.Windows.Input.Cursors.Hand;
+        curPill.ToolTip="点击切换人民币 / 美元显示";
+        curPill.MouseLeftButtonUp+=(s,e)=>{cny=!cny;DisplayReport();};
+        c2Top.Children.Add(curPill);
+        c2.Children.Add(c2Top);
+        var c2Val=NumText(Price(all,Money),29,mint,true);
+        c2Val.Margin=new Thickness(0,6,0,6);
+        c2.Children.Add(c2Val);
+        string c2Sub=cny?"汇率 "+RateLabel():"按标准 API 单价估算";
+        c2.Children.Add(Text(c2Sub,11.5,muted));
+        Put(sum,2,c2);
+
+        Put(sum,3,new Border{Width=1,Background=ColorOf("#253449"),Margin=new Thickness(18,4,18,4)});
+
+        // 列 3: 未定价
+        var c3=new StackPanel();
+        c3.Children.Add(Text("未定价 Token",12.5,muted,true));
+        var c3Val=NumText(onlyCalls?"—":N(all.missing),27,all.missing>0?ink:muted,true);
+        c3Val.Margin=new Thickness(0,6,0,6);
+        c3.Children.Add(c3Val);
+        string c3Sub=onlyCalls?"仅统计响应次数":all.missing>0?"含未录入单价模型  ·  共 "+N(all.calls)+" 次调用":"共 "+N(all.calls)+" 次模型调用";
+        c3.Children.Add(Text(c3Sub,11.5,muted));
+        Put(sum,4,c3);
+
+        heroGrid.Children.Add(sum);
+        AddBlock(GlassCard(heroGrid,0,16,true));
+
+        // 平台卡片网格
+        bool fullOnlyCalls=OnlyQoder() && fullTotals.total==0;
+        long grandTotal=fullOnlyCalls?fullTotals.calls:fullTotals.total;
         var platforms=new System.Windows.Controls.Primitives.UniformGrid {Columns=visible.Count==4?2:Math.Min(3,visible.Count)};
         for(int index=0;index<keys.Length;index++)
-            if(visible.Contains(keys[index])) platforms.Children.Add(Platform(index,new Totals(full.Where(r=>r.platform==keys[index]))));
-        platforms.Margin=new Thickness(-4,-4,-4,8);content.Children.Add(platforms);
+            if(visible.Contains(keys[index])) platforms.Children.Add(Platform(index,new Totals(full.Where(r=>r.platform==keys[index])),grandTotal,fullOnlyCalls));
+        platforms.Margin=new Thickness(-5,-5,-5,9);content.Children.Add(platforms);
+
+        // 趋势图
         AddBlock(Chart(rows,from,through));
+
+        // 模型明细表
         var table=new StackPanel();
-        table.Children.Add(Text("模型明细",16,ink,true));
-        Action<string[],string> line=(vals,color)=>{
-            var grid=Columns(2.2,1.1,1.1,1.1,.9,.8,.9);
-            grid.Margin=new Thickness(0,9,0,0);
-            for(int col=0;col<vals.Length;col++) {
-                var cell=Text(vals[col],12,col==0?color:(color==muted?muted:ink));
-                cell.ToolTip=vals[col];cell.TextAlignment=col==0?TextAlignment.Left:TextAlignment.Right;
-                Put(grid,col,cell);
-            }
-            table.Children.Add(grid);
+        var tableHead=Columns(1,0);
+        Put(tableHead,0,Text("模型明细",15.5,ink,true));
+        var grouped=rows.GroupBy(r=>new {r.platform,r.model})
+            .Select(g=>new {Platform=g.Key.platform,Model=g.Key.model,Stats=new Totals(g)}).ToList();
+        Put(tableHead,1,Pill(grouped.Count+" 个模型","#121C2A",muted,"#26364D",11));
+        table.Children.Add(tableHead);
+
+        Func<string,int,TextBlock> sortHeader=(title,colIdx)=>{
+            string arrow=sortCol==colIdx?(sortAsc?" ▴":" ▾"):"";
+            var tb=Text(title+arrow,11.5,sortCol==colIdx?mint:muted,sortCol==colIdx);
+            tb.TextAlignment=TextAlignment.Right;
+            tb.Cursor=System.Windows.Input.Cursors.Hand;
+            tb.ToolTip="点击按"+title+"排序";
+            tb.MouseLeftButtonUp+=(s,e)=>{
+                if(sortCol==colIdx) sortAsc=!sortAsc;
+                else {sortCol=colIdx;sortAsc=false;}
+                DisplayReport();
+            };
+            return tb;
         };
-        line(new[]{"平台 / 模型",onlyCalls?"响应次数":"总 Token","非缓存输入","缓存读取","输出","命中率","估算费用"},muted);
-        foreach(var g in rows.GroupBy(r=>new {r.platform,r.model}).OrderByDescending(g=>g.Sum(x=>x.total))) {
-            var t=new Totals(g);string name=g.Key.model;
-            string price=name=="codex-auto-review"?"免费":t.missing>0?"未定价":Money(t.cost);
-            int index=Array.IndexOf(keys,g.Key.platform);
-            string label=names[index]+" / "+(name=="unknown"?"未记录模型":name);
-            if(t.total==0)line(new[]{label,N(t.calls)+" 次","—","—","—","—","—"},accents[index]);
-            else line(new[]{label,N(t.total),N(t.raw),N(t.hit),N(t.output),t.Rate,price},accents[index]);
+
+        var headerRow=Columns(2.3,1.05,1.05,1.0,.85,.85,.95);
+        headerRow.Margin=new Thickness(10,8,10,8);
+        Put(headerRow,0,Text("平台 / 模型",11.5,muted,true));
+        Put(headerRow,1,onlyCalls?Text("响应次数",11.5,muted,true):sortHeader("总 Token",0));
+        var h2=Text("非缓存输入",11.5,muted,true);h2.TextAlignment=TextAlignment.Right;Put(headerRow,2,h2);
+        var h3=Text("缓存读取",11.5,muted,true);h3.TextAlignment=TextAlignment.Right;Put(headerRow,3,h3);
+        var h4=Text("输出",11.5,muted,true);h4.TextAlignment=TextAlignment.Right;Put(headerRow,4,h4);
+        Put(headerRow,5,sortHeader("命中率",1));
+        Put(headerRow,6,sortHeader("估算费用",2));
+        if(onlyCalls)((TextBlock)headerRow.Children[1]).TextAlignment=TextAlignment.Right;
+        table.Children.Add(new Border{Background=ColorOf("#0E1622"),CornerRadius=new CornerRadius(8),Margin=new Thickness(0,12,0,4),Child=headerRow});
+
+        if(sortCol==0) grouped=sortAsc?grouped.OrderBy(x=>x.Stats.total).ThenBy(x=>x.Stats.calls).ToList():grouped.OrderByDescending(x=>x.Stats.total).ThenByDescending(x=>x.Stats.calls).ToList();
+        else if(sortCol==1) grouped=sortAsc?grouped.OrderBy(x=>x.Stats.HitRatio).ThenByDescending(x=>x.Stats.total).ToList():grouped.OrderByDescending(x=>x.Stats.HitRatio).ThenByDescending(x=>x.Stats.total).ToList();
+        else grouped=sortAsc?grouped.OrderBy(x=>x.Stats.cost).ThenByDescending(x=>x.Stats.total).ToList():grouped.OrderByDescending(x=>x.Stats.cost).ThenByDescending(x=>x.Stats.total).ToList();
+
+        long maxModelTotal=grouped.Count==0?0:grouped.Max(x=>x.Stats.total);
+
+        for(int idx=0;idx<grouped.Count;idx++) {
+            var item=grouped[idx];
+            var t=item.Stats;
+            string name=item.Model;
+            int pIndex=Array.IndexOf(keys,item.Platform);
+            string accent=accents[pIndex];
+            string pName=names[pIndex];
+
+            var rowGrid=Columns(2.3,1.05,1.05,1.0,.85,.85,.95);
+            rowGrid.Margin=new Thickness(10,9,10,9);
+
+            // 第 1 列：收敛用色（小圆点 + 柔和平台标签 + 白色模型名 + 占比微条）
+            var mCol=new StackPanel();
+            var mTop=new StackPanel{Orientation=Orientation.Horizontal};
+            var mDot=Dot(accent,7);mDot.Margin=new Thickness(0,0,7,0);
+            mTop.Children.Add(mDot);
+            var pTag=Pill(pName,"#1F2B3D",muted,null,10);
+            pTag.Margin=new Thickness(0,0,8,0);
+            mTop.Children.Add(pTag);
+            var mName=Text(name=="unknown"?"未记录模型":name,12.5,ink,true);
+            mName.ToolTip=pName+" / "+(name=="unknown"?"未记录模型":name);
+            mTop.Children.Add(mName);
+            mCol.Children.Add(mTop);
+            if(maxModelTotal>0 && t.total>0) {
+                double rRatio=Math.Max(0.02,(double)t.total/maxModelTotal);
+                var barWrap=Columns(rRatio,Math.Max(0,1-rRatio));
+                barWrap.Margin=new Thickness(14,4,24,0);
+                Put(barWrap,0,new Border{Height=2,Background=ColorOf(accent),Opacity=0.65,CornerRadius=new CornerRadius(1)});
+                mCol.Children.Add(barWrap);
+            }
+            Put(rowGrid,0,mCol);
+
+            if(t.total==0) {
+                var cCalls=NumText(N(t.calls)+" 次",12.5,ink,true);cCalls.TextAlignment=TextAlignment.Right;Put(rowGrid,1,cCalls);
+                for(int col=2;col<=6;col++) {
+                    var dash=NumText("—",12,dim);dash.TextAlignment=TextAlignment.Right;Put(rowGrid,col,dash);
+                }
+            } else {
+                var cTot=NumText(N(t.total),12.5,ink,true);cTot.TextAlignment=TextAlignment.Right;Put(rowGrid,1,cTot);
+                var cRaw=NumText(N(t.raw),12,muted);cRaw.TextAlignment=TextAlignment.Right;Put(rowGrid,2,cRaw);
+                var cHit=NumText(N(t.hit),12,muted);cHit.TextAlignment=TextAlignment.Right;Put(rowGrid,3,cHit);
+                var cOut=NumText(N(t.output),12,muted);cOut.TextAlignment=TextAlignment.Right;Put(rowGrid,4,cOut);
+                var cRate=NumText(t.Rate,12,t.HitRatio>=0.7?mint:ink,t.HitRatio>=0.7);cRate.TextAlignment=TextAlignment.Right;Put(rowGrid,5,cRate);
+
+                if(name=="codex-auto-review") {
+                    var freePill=Pill("免费","#152D2C",mint,"#24504A",10.5);
+                    freePill.HorizontalAlignment=HorizontalAlignment.Right;
+                    Put(rowGrid,6,freePill);
+                } else if(t.missing>0) {
+                    var missPill=Pill("未定价","#2B2318","#FFBA78","#463823",10.5);
+                    missPill.HorizontalAlignment=HorizontalAlignment.Right;
+                    Put(rowGrid,6,missPill);
+                } else {
+                    var cCost=NumText(Money(t.cost),12.5,ink,true);cCost.TextAlignment=TextAlignment.Right;Put(rowGrid,6,cCost);
+                }
+            }
+
+            if(idx>0) table.Children.Add(new Border{Height=1,Background=ColorOf("#1A2537"),Margin=new Thickness(8,0,8,0)});
+            var rowWrap=new Border{CornerRadius=new CornerRadius(8),Background=Brushes.Transparent,Child=rowGrid};
+            rowWrap.MouseEnter+=(s,e)=>rowWrap.Background=ColorOf("#1A2639");
+            rowWrap.MouseLeave+=(s,e)=>rowWrap.Background=Brushes.Transparent;
+            table.Children.Add(rowWrap);
         }
-        if(rows.Count==0)table.Children.Add(Text("该时段暂无用量记录。",14,muted));
-        AddBlock(Box(table));
-        content.Children.Add(Text("* 费用仅含已定价用量。"+(rows.Any(r=>r.platform=="Q" && r.total==0)?"Qoder 无有效 Token 时仅展示响应次数。":"")+
-            (rows.Any(r=>r.model.StartsWith("deepseek-"))?"DeepSeek 按当前工作日峰谷价估算，未扣除节假日。":""),12,muted));
+
+        if(rows.Count==0) {
+            var empty=Text("该时段暂无用量记录。",13.5,muted);
+            empty.Margin=new Thickness(10,14,10,6);
+            table.Children.Add(empty);
+        }
+        AddBlock(GlassCard(table,18,14,false));
+
+        var footnote=Text("* 费用仅含已定价用量。"+(rows.Any(r=>r.platform=="Q" && r.total==0)?"Qoder 无有效 Token 时仅展示响应次数。":"")+
+            (rows.Any(r=>r.model.StartsWith("deepseek-"))?"DeepSeek 按当前工作日峰谷价估算，未扣除节假日。":""),11.5,dim);
+        footnote.Margin=new Thickness(4,0,4,6);
+        content.Children.Add(footnote);
+
         var day=new Totals(included.Where(r=>r.hour.StartsWith(today.ToString("yyyy-MM-dd"))));
         tray.Text=visible.Count==1 && visible.Contains("Q") && day.total==0
             ?"今日  "+N(day.calls)+" 次响应"
@@ -479,11 +985,25 @@ partial class Meter : Window {
     }
     [STAThread]
     static void Main() {
+        string exeName=Path.GetFileName(typeof(Meter).Assembly.Location);
+        string mutexName=string.Equals(exeName,"双平台用量监控.exe",StringComparison.OrdinalIgnoreCase)
+            ?"Local\\DualUsage_Taoyiduan_V1"
+            :"Local\\DualUsage_Taoyiduan_Preview_V1";
+        string wakeName=mutexName+"_Wake";
         bool first;
-        using(var mutex=new System.Threading.Mutex(true,"Local\\DualUsage_Taoyiduan_V1",out first)) {
-            if(!first){Forms.MessageBox.Show("监控已运行，单击系统托盘中的柱状图图标即可打开。");return;}
-            var app=new Application();
-            app.Run(new Meter());
+        using(var mutex=new System.Threading.Mutex(true,mutexName,out first)) {
+            if(!first) {
+                try {
+                    using(var wake=System.Threading.EventWaitHandle.OpenExisting(wakeName)) {
+                        wake.Set();
+                    }
+                } catch {}
+                return;
+            }
+            using(var wake=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,wakeName)) {
+                var app=new Application();
+                app.Run(new Meter(wake));
+            }
         }
     }
 }

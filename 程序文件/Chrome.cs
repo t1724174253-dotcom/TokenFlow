@@ -4,12 +4,87 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Shell;
 
 partial class Meter {
+    readonly Border windowFrame=new Border {BorderThickness=new Thickness(1)};
+    static Brush Grad(string top,string bottom,bool diagonal=false) {
+        var c1=(Color)ColorConverter.ConvertFromString(top);
+        var c2=(Color)ColorConverter.ConvertFromString(bottom);
+        var b=new LinearGradientBrush(c1,c2,new Point(0,0),diagonal?new Point(1,1):new Point(0,1));
+        b.Freeze();
+        return b;
+    }
+    static Border GlassCard(UIElement child,int padding=18,int radius=14,bool hero=false) {
+        var b=new Border {
+            Background=hero?Grad("#1B2A3E","#121B2A",true):Grad("#182232","#121A27"),
+            BorderBrush=hero?Grad("#465D7C","#223146"):Grad("#3A4D68","#1E2A3C"),
+            BorderThickness=new Thickness(1),
+            CornerRadius=new CornerRadius(radius),
+            Padding=new Thickness(padding),
+            Child=child
+        };
+        return b;
+    }
+    static Border Pill(string text,string bgHex,string fgHex,string borderHex=null,double fontSize=11) {
+        var tb=Text(text,fontSize,fgHex,true);
+        tb.HorizontalAlignment=HorizontalAlignment.Center;
+        var b=new Border {
+            Background=ColorOf(bgHex),
+            CornerRadius=new CornerRadius(6),
+            Padding=new Thickness(7,2,7,2),
+            VerticalAlignment=VerticalAlignment.Center,
+            Child=tb
+        };
+        if(borderHex!=null) {
+            b.BorderBrush=ColorOf(borderHex);
+            b.BorderThickness=new Thickness(1);
+        }
+        return b;
+    }
+    static void AnimateIn(UIElement el,double fromY=6,int ms=140) {
+        var tt=new TranslateTransform(0,fromY);
+        el.RenderTransform=tt;
+        el.Opacity=0;
+        var dur=new Duration(TimeSpan.FromMilliseconds(ms));
+        var ease=new QuadraticEase {EasingMode=EasingMode.EaseOut};
+        var fade=new DoubleAnimation(0,1,dur) {EasingFunction=ease};
+        var slide=new DoubleAnimation(fromY,0,dur) {EasingFunction=ease};
+        el.BeginAnimation(UIElement.OpacityProperty,fade);
+        tt.BeginAnimation(TranslateTransform.YProperty,slide);
+    }
+    void SetupTheme() {
+        Background=ColorOf("#0A0E16");
+        windowFrame.Background=Grad("#0F1623","#0A0E16");
+        windowFrame.BorderBrush=ColorOf("#2B384C");
+        Resources[typeof(ToolTip)]=System.Windows.Markup.XamlReader.Parse(@"
+<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='ToolTip'>
+ <Setter Property='OverridesDefaultStyle' Value='True'/>
+ <Setter Property='HasDropShadow' Value='False'/>
+ <Setter Property='Background' Value='#F2161F2D'/>
+ <Setter Property='BorderBrush' Value='#425570'/>
+ <Setter Property='BorderThickness' Value='1'/>
+ <Setter Property='Foreground' Value='#F2F5F9'/>
+ <Setter Property='FontSize' Value='12'/>
+ <Setter Property='Padding' Value='12,9'/>
+ <Setter Property='Template'>
+  <Setter.Value>
+   <ControlTemplate TargetType='ToolTip'>
+    <Border Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='10' Padding='{TemplateBinding Padding}' Margin='8'>
+     <Border.Effect><DropShadowEffect BlurRadius='18' ShadowDepth='4' Opacity='0.45' Color='#000000'/></Border.Effect>
+     <ContentPresenter/>
+    </Border>
+   </ControlTemplate>
+  </Setter.Value>
+ </Setter>
+</Style>");
+    }
     Button WindowButton(string glyph,string hint,Action click) {
-        var b=Tile(glyph,click,false,"Transparent","#B6C3D8");
-        b.Width=36;b.Height=32;b.FontFamily=new FontFamily("Segoe MDL2 Assets");b.FontSize=11;
+        var b=Tile(glyph,click,false,"Transparent","#B6C3D8",8);
+        b.Width=34;b.Height=30;b.FontFamily=new FontFamily("Segoe MDL2 Assets");b.FontSize=11;
+        b.Margin=new Thickness(3,0,0,0);
         b.ToolTip=hint;
         System.Windows.Automation.AutomationProperties.SetName(b,hint);
         WindowChrome.SetIsHitTestVisibleInChrome(b,true);
@@ -17,15 +92,22 @@ partial class Meter {
     }
     void SetupHeader(Grid head) {
         WindowChrome.SetWindowChrome(this,new WindowChrome {
-            CaptionHeight=52, ResizeBorderThickness=new Thickness(6),GlassFrameThickness=new Thickness(0),
+            CaptionHeight=54, ResizeBorderThickness=new Thickness(6),GlassFrameThickness=new Thickness(0),
             CornerRadius=new CornerRadius(0), UseAeroCaptionButtons=false
         });
-        var brand=new StackPanel {Orientation=Orientation.Horizontal,Height=34};
+        var brand=new StackPanel {Orientation=Orientation.Horizontal,Height=34,VerticalAlignment=VerticalAlignment.Center};
         var logo=System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(trayIcon.Handle,Int32Rect.Empty,System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
-        brand.Children.Add(new Image{Source=logo,Height=26,Width=26,Margin=new Thickness(0,0,9,0)});
-        brand.Children.Add(Text("TokenFlow",20,ink,true));
+        var iconFrame=new Border {
+            Width=30,Height=30,CornerRadius=new CornerRadius(8),
+            Background=Grad("#22324A","#152031",true),
+            BorderBrush=ColorOf("#3D5372"),BorderThickness=new Thickness(1),
+            Margin=new Thickness(0,0,10,0),VerticalAlignment=VerticalAlignment.Center,
+            Child=new Image{Source=logo,Height=20,Width=20}
+        };
+        brand.Children.Add(iconFrame);
+        brand.Children.Add(Text("TokenFlow",19,ink,true));
         Put(head,0,brand);
-        var buttons=new StackPanel {Orientation=Orientation.Horizontal,Margin=new Thickness(14,0,0,0)};
+        var buttons=new StackPanel {Orientation=Orientation.Horizontal,Margin=new Thickness(14,0,0,0),VerticalAlignment=VerticalAlignment.Center};
         buttons.Children.Add(WindowButton("\uE921","最小化",()=>SystemCommands.MinimizeWindow(this)));
         var expand=WindowButton("\uE922","最大化",()=>{
             if(WindowState==WindowState.Maximized) SystemCommands.RestoreWindow(this);
@@ -33,6 +115,7 @@ partial class Meter {
         });
         StateChanged+=(s,e)=>{
             bool full=WindowState==WindowState.Maximized;
+            windowFrame.BorderThickness=new Thickness(full?0:1);
             shell.Margin=full?SystemParameters.WindowResizeBorderThickness:new Thickness(0);
             expand.Content=full?"\uE923":"\uE922";
             expand.ToolTip=full?"还原":"最大化";
@@ -40,8 +123,8 @@ partial class Meter {
         };
         buttons.Children.Add(expand);
         var close=WindowButton("\uE8BB","隐藏到托盘",Close);
-        close.MouseEnter+=(s,e)=>{close.Background=ColorOf("#CC4157");close.Foreground=ColorOf("#FFFFFF");};
-        close.MouseLeave+=(s,e)=>close.Foreground=ColorOf("#B6C3D8");
+        close.MouseEnter+=(s,e)=>{close.Background=ColorOf("#D9465C");close.Foreground=ColorOf("#FFFFFF");};
+        close.MouseLeave+=(s,e)=>{close.Background=Brushes.Transparent;close.Foreground=ColorOf("#B6C3D8");};
         buttons.Children.Add(close);
         Put(head,4,buttons);
         foreach(UIElement item in head.Children)
@@ -65,14 +148,21 @@ partial class Meter {
         return label;
     }
     Button MenuButton(string glyph,TextBlock label,Action open,string hint) {
-        var b=Tile("",open,false,"#222F42");
+        var b=Btn("",open,9);
+        b.Margin=new Thickness(8,0,0,0);
+        b.Height=34;
+        b.Padding=new Thickness(13,0,13,0);
+        b.Background=Grad("#222E41","#1A2434");
+        b.BorderBrush=ColorOf("#364761");
+        b.BorderThickness=new Thickness(1);
         var row=new StackPanel{Orientation=Orientation.Horizontal};
         row.Children.Add(Symbol(glyph,14,mint));
-        label.Margin=new Thickness(9,0,12,0);
+        label.Margin=new Thickness(9,0,11,0);
         row.Children.Add(label);
         row.Children.Add(Symbol("\uE70D",10,muted));
-        b.Content=row;b.Height=34;b.Padding=new Thickness(13,0,13,0);
-        b.Margin=new Thickness(8,0,0,0);
+        b.Content=row;
+        b.MouseEnter+=(s,e)=>{b.Background=Grad("#2A3950","#202C40");b.BorderBrush=ColorOf("#4D6485");};
+        b.MouseLeave+=(s,e)=>{b.Background=Grad("#222E41","#1A2434");b.BorderBrush=ColorOf("#364761");};
         System.Windows.Automation.AutomationProperties.SetName(b,hint);
         return b;
     }
@@ -81,15 +171,30 @@ partial class Meter {
         UpdatePeriod();
         custom=MenuButton("\uE787",periodLabel,()=>ToggleMenu(custom),"选择日期");
         settingsButton=MenuButton("\uE713",Text("设置",13,ink,true),()=>ToggleMenu(settingsButton),"设置");
-        var refresh=WindowButton("\uE72C","刷新用量和汇率",()=>{FetchRate(true);RefreshData();});
-        refresh.FontSize=15;refresh.Margin=new Thickness(6,0,0,0);
+        var refresh=Btn("",()=>{FetchRate(true);RefreshData();},9);
+        refresh.Content=Symbol("\uE72C",14,"#C6D3E6");
+        refresh.Width=34;refresh.Height=34;refresh.Padding=new Thickness(0);
+        refresh.Margin=new Thickness(8,0,0,0);
+        refresh.Background=Grad("#222E41","#1A2434");
+        refresh.BorderBrush=ColorOf("#364761");
+        refresh.BorderThickness=new Thickness(1);
+        refresh.ToolTip="刷新用量和汇率";
+        refresh.MouseEnter+=(s,e)=>{refresh.Background=Grad("#2A3950","#202C40");refresh.BorderBrush=ColorOf("#4D6485");};
+        refresh.MouseLeave+=(s,e)=>{refresh.Background=Grad("#222E41","#1A2434");refresh.BorderBrush=ColorOf("#364761");};
+        System.Windows.Automation.AutomationProperties.SetName(refresh,"刷新用量和汇率");
         Put(head,1,custom);Put(head,2,settingsButton);Put(head,3,refresh);
-        flyout=Box(options,"#1D293A",6);
-        flyout.BorderBrush=ColorOf("#37485F");flyout.BorderThickness=new Thickness(1);
-        flyout.HorizontalAlignment=HorizontalAlignment.Right;
-        flyout.VerticalAlignment=VerticalAlignment.Top;
-        flyout.Visibility=Visibility.Collapsed;
-        flyout.Effect=new System.Windows.Media.Effects.DropShadowEffect{BlurRadius=20,ShadowDepth=5,Opacity=.32};
+        flyout=new Border {
+            Background=ColorOf("#F4172131"),
+            BorderBrush=Grad("#445875","#26354B"),
+            BorderThickness=new Thickness(1),
+            CornerRadius=new CornerRadius(12),
+            Padding=new Thickness(6),
+            HorizontalAlignment=HorizontalAlignment.Right,
+            VerticalAlignment=VerticalAlignment.Top,
+            Visibility=Visibility.Collapsed,
+            Child=options,
+            Effect=new DropShadowEffect{BlurRadius=28,ShadowDepth=10,Opacity=.45,Color=Colors.Black}
+        };
         shell.Children.Add(flyout);
         PreviewMouseDown+=(s,e)=>{
             if(owner!=null && !flyout.IsMouseOver && !owner.IsMouseOver)DismissMenu();
@@ -115,12 +220,12 @@ partial class Meter {
         previous.Focus();
     }
     void Option(string label,string hint,Action action,bool active=false) {
-        var b=Tile("",()=>{DismissMenu();action();},false,active?"#203F44":"Transparent");
+        var b=Tile("",()=>{DismissMenu();action();},false,active?"#1E3E44":"Transparent",ink,7);
         var row=Columns(1,0);
-        row.Width=flyout.Width-40;
+        row.Width=flyout.Width-34;
         Put(row,0,Text(label,13,active?mint:ink,active));
         Put(row,1,active?Symbol("\uE73E",13,mint):Text(hint,12,muted));
-        b.Height=38;b.Content=row;
+        b.Height=36;b.Margin=new Thickness(0,1,0,1);b.Content=row;
         System.Windows.Automation.AutomationProperties.SetName(b,label+" "+hint);
         options.Children.Add(b);
     }
@@ -129,7 +234,7 @@ partial class Meter {
         DismissMenu();owner=target;
         options.Children.Clear();
         bool dates=target==custom;
-        flyout.Width=dates?186:220;
+        flyout.Width=dates?192:232;
         if(dates) {
             for(int i=0;i<presets.Length;i++){
                 int index=i;
@@ -144,20 +249,21 @@ partial class Meter {
         var p=target.TranslatePoint(new Point(target.ActualWidth,target.ActualHeight),shell);
         flyout.Margin=new Thickness(0,p.Y+8,Math.Max(12,shell.ActualWidth-p.X),0);
         flyout.Visibility=Visibility.Visible;
+        AnimateIn(flyout,-6,130);
         options.Children[dates?scope:0].Focus();
     }
     readonly DrawIcon trayIcon=DrawIcon.ExtractAssociatedIcon(typeof(Meter).Assembly.Location);
     ScrollViewer MakeViewer() {
         var viewer=new ScrollViewer {Content=content,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Margin=new Thickness(0,0,-15,0)};
-        content.Margin=new Thickness(0,0,4,0);
+        content.Margin=new Thickness(0,0,6,0);
         viewer.Resources[typeof(ScrollBar)]=System.Windows.Markup.XamlReader.Parse(@"
 <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>
  <Setter Property='Width' Value='12'/>
  <Setter Property='Template'><Setter.Value>
   <ControlTemplate TargetType='ScrollBar'>
    <Grid Background='Transparent' Margin='0,2'>
-    <Border Background='#192332' CornerRadius='2' Width='3'/>
+    <Border Background='#151E2C' CornerRadius='2' Width='3'/>
     <Track x:Name='PART_Track' Orientation='Vertical' IsDirectionReversed='True'>
      <Track.Resources>
       <Style TargetType='RepeatButton'><Setter Property='Focusable' Value='False'/><Setter Property='Template'><Setter.Value>
@@ -167,9 +273,9 @@ partial class Meter {
      <Track.DecreaseRepeatButton><RepeatButton Command='ScrollBar.PageUpCommand'/></Track.DecreaseRepeatButton>
      <Track.Thumb>
       <Thumb MinHeight='24'><Thumb.Template><ControlTemplate TargetType='Thumb'>
-       <Grid Background='Transparent'><Border x:Name='bar' Width='5' CornerRadius='4' Background='#52647E'/></Grid>
+       <Grid Background='Transparent'><Border x:Name='bar' Width='5' CornerRadius='4' Background='#465770'/></Grid>
        <ControlTemplate.Triggers>
-        <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bar' Property='Width' Value='7'/><Setter TargetName='bar' Property='Background' Value='#7B96B4'/></Trigger>
+        <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bar' Property='Width' Value='7'/><Setter TargetName='bar' Property='Background' Value='#728CA8'/></Trigger>
         <Trigger Property='IsDragging' Value='True'><Setter TargetName='bar' Property='Background' Value='#59E1C0'/></Trigger>
        </ControlTemplate.Triggers>
       </ControlTemplate></Thumb.Template></Thumb>
@@ -183,4 +289,3 @@ partial class Meter {
         return viewer;
     }
 }
-
