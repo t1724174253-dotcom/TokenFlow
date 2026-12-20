@@ -21,6 +21,12 @@ public class Row {
     public long @out { get { return output; } set { output=value; } }
     public double cost;
 }
+public class Slice {
+    public string platform, day;
+    public int slot;
+    public long total, calls;
+    public double cost;
+}
 public class CustomPlatformItem {
     public string key, name, accent, path;
 }
@@ -31,11 +37,17 @@ class PlatformDef {
         key=k;name=n;accent=a;hint=h;isCustom=c;
     }
 }
+public class ModelPriceInfo {
+    public string source, matched;
+    public double[] rate;
+}
 public class Report {
     public Dictionary<string,int> files;
     public int errors;
     public bool zstd=true, skippedZstd=false;
     public List<Row> rows;
+    public List<Slice> slices;
+    public Dictionary<string,ModelPriceInfo> modelPricing;
 }
 class Totals {
     public long total,raw,hit,output,missing,calls;
@@ -421,6 +433,7 @@ partial class Meter : Window {
         SetupMenus(head);SetupHeader(head);LoadPlatforms();
         dock.Children.Add(MakeViewer());
         LoadRate();
+        LoadOnlinePrices();
         var menu=new Forms.ContextMenuStrip();
         menu.Items.Add("打开用量面板",null,(s,e)=>ShowMain());
         menu.Items.Add("立即刷新",null,(s,e)=>{FetchRate(true);RefreshData();});
@@ -509,93 +522,605 @@ partial class Meter : Window {
         }
         ShowRate();DisplayReport();
     }
-    void Settings() {
-        OpenModal(520);
-        sheet.Children.Clear();
-        var title=Columns(1,0);
-        Put(title,0,Text("计价与汇率设置",18,soft,true));
-        var cancel=Tile("×",ClosePicker,false,"Transparent",muted,8);
-        cancel.Width=30;cancel.Height=30;cancel.FontSize=18;
-        Put(title,1,cancel);
-        sheet.Children.Add(title);
+    string onlinePricesFile {get{return Path.Combine(dataDir,"在线单价.json");}}
+    string customPricesFile {get{return Path.Combine(dataDir,"自定义单价.json");}}
+    string priceSource="";
+    DateTime priceUpdatedLocal, priceUpdatedUtc, nextPriceFetch;
+    int priceCount;
+    bool fetchingPrices, priceFetchFailed, rescanAfterBusy;
+    TextBlock priceInfo;
+    Button priceRefreshBtn;
 
-        var rateCardContent=new StackPanel();
-        var top=Columns(1,0);
-        Put(top,0,Text("美元兑人民币  ·  自动更新",14,soft,true));
-        var refreshBtn=Btn("更新汇率",()=>FetchRate(true),8);
-        refreshBtn.Background=ColorOf("#223045");
-        refreshBtn.BorderBrush=ColorOf("#364964");
-        refreshBtn.BorderThickness=new Thickness(1);
-        refreshBtn.Padding=new Thickness(12,5,12,5);
-        Put(top,1,refreshBtn);
-        rateCardContent.Children.Add(top);
-
-        rateInfo=NumText("",14,mint,true);
-        rateInfo.Margin=new Thickness(0,8,0,6);
-        rateCardContent.Children.Add(rateInfo);
-        ShowRate();
-        rateCardContent.Children.Add(Text("新浪财经 · 在岸人民币 · 北京时间 · 每 5 分钟查询，行情可能延迟",11,muted));
-        var rateNote2=Text("所有日期按最新报价折算，断网时沿用上次报价。",11,dim);
-        rateNote2.Margin=new Thickness(0,2,0,0);
-        rateCardContent.Children.Add(rateNote2);
-
-        var rateCard=new Border {
-            Background=ColorOf("#0F1724"),
-            BorderBrush=ColorOf("#26354A"),
-            BorderThickness=new Thickness(1),
-            CornerRadius=new CornerRadius(12),
-            Padding=new Thickness(13),
-            Margin=new Thickness(0,10,0,12),
-            Child=rateCardContent
-        };
-        sheet.Children.Add(rateCard);
-
-        var priceTitle=Columns(1,0);
-        priceTitle.Margin=new Thickness(0,0,0,6);
-        Put(priceTitle,0,Text("标准 API 参考单价",14,soft,true));
-        Put(priceTitle,1,Text("单位：美元 / 百万 Token",11,muted));
-        sheet.Children.Add(priceTitle);
-
-        var priceRows=new StackPanel();
-        Action<string[],bool> addPriceRow=(cols,isHeader)=>{
-            var g=Columns(1.7,.8,.8,.8);
-            g.Margin=new Thickness(12,isHeader?7:5,12,isHeader?7:5);
-            for(int i=0;i<4;i++) {
-                var tb=isHeader?Text(cols[i],11,muted,true):NumText(cols[i],12,i==0?soft:muted,i==0);
-                tb.TextAlignment=i==0?TextAlignment.Left:TextAlignment.Right;
-                Put(g,i,tb);
+    static void SaveAtomic(string path,string content) {
+        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(temp,content,new UTF8Encoding(false));
+            if(File.Exists(path)) File.Replace(temp,path,null);
+            else File.Move(temp,path);
+        } finally {
+            try {if(File.Exists(temp))File.Delete(temp);} catch(IOException){} catch(UnauthorizedAccessException){}
+        }
+    }
+    static string HttpGetUtf8(string url,int timeoutMs) {
+        try {System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;} catch {}
+        try {System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)12288;} catch {}
+        var req=(System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+        req.UserAgent="TokenFlow/2.2";
+        req.AutomaticDecompression=System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate;
+        req.Timeout=req.ReadWriteTimeout=timeoutMs;
+        req.CachePolicy=new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+        using(var res=req.GetResponse())
+        using(var reader=new StreamReader(res.GetResponseStream(),Encoding.UTF8)) {
+            return reader.ReadToEnd();
+        }
+    }
+    static bool TryParseDoubleObj(object val,out double result) {
+        result=0;
+        if(val==null)return false;
+        if(val is double){result=(double)val;return !double.IsNaN(result) && !double.IsInfinity(result);}
+        if(val is decimal){result=(double)(decimal)val;return true;}
+        if(val is int){result=(int)val;return true;}
+        if(val is long){result=(long)val;return true;}
+        if(val is float){result=(float)val;return !double.IsNaN(result) && !double.IsInfinity(result);}
+        string s=val as string;
+        if(string.IsNullOrWhiteSpace(s))return false;
+        return double.TryParse(s.Trim(),System.Globalization.NumberStyles.Float,inv,out result) && !double.IsNaN(result) && !double.IsInfinity(result);
+    }
+    static Dictionary<string,double[]> ParseOpenRouterCatalog(string json) {
+        var ser=new JavaScriptSerializer {MaxJsonLength=64000000};
+        var root=ser.DeserializeObject(json) as IDictionary<string,object>;
+        if(root==null || !root.ContainsKey("data"))return null;
+        var list=root["data"] as System.Collections.IEnumerable;
+        if(list==null)return null;
+        var models=new Dictionary<string,double[]>(StringComparer.OrdinalIgnoreCase);
+        foreach(var item in list) {
+            var d=item as IDictionary<string,object>;
+            if(d==null || !d.ContainsKey("id") || !d.ContainsKey("pricing"))continue;
+            string id=d["id"] as string;
+            if(string.IsNullOrWhiteSpace(id))continue;
+            id=id.Trim();
+            if(id.StartsWith("~") || id.IndexOf(':')>=0)continue;
+            var p=d["pricing"] as IDictionary<string,object>;
+            if(p==null)continue;
+            double inp,outp;
+            if(!p.ContainsKey("prompt") || !TryParseDoubleObj(p["prompt"],out inp))continue;
+            if(!p.ContainsKey("completion") || !TryParseDoubleObj(p["completion"],out outp))continue;
+            if(inp<0 || outp<0 || inp>1 || outp>1)continue;
+            double hit=inp;
+            double parsedHit;
+            if(p.ContainsKey("input_cache_read") && TryParseDoubleObj(p["input_cache_read"],out parsedHit) && parsedHit>=0 && parsedHit<=1) {
+                hit=parsedHit;
             }
-            if(isHeader) {
-                priceRows.Children.Add(new Border{Background=ColorOf("#141F2F"),CornerRadius=new CornerRadius(8,8,0,0),Child=g});
+            double inM=Math.Round(inp*1e6,6);
+            double hitM=Math.Round(hit*1e6,6);
+            double outM=Math.Round(outp*1e6,6);
+            if(!models.ContainsKey(id)) models[id]=new[]{inM,hitM,outM};
+        }
+        return models.Count>=50?models:null;
+    }
+    static Dictionary<string,double[]> ParseLiteLlmCatalog(string json) {
+        var ser=new JavaScriptSerializer {MaxJsonLength=64000000};
+        var root=ser.DeserializeObject(json) as IDictionary<string,object>;
+        if(root==null)return null;
+        var models=new Dictionary<string,double[]>(StringComparer.OrdinalIgnoreCase);
+        foreach(var kv in root) {
+            string id=kv.Key;
+            if(string.IsNullOrWhiteSpace(id) || id=="sample_spec")continue;
+            id=id.Trim();
+            if(id.StartsWith("~"))continue;
+            var p=kv.Value as IDictionary<string,object>;
+            if(p==null)continue;
+            if(p.ContainsKey("mode")) {
+                string mode=p["mode"] as string;
+                if(!string.IsNullOrEmpty(mode) && mode!="chat" && mode!="responses")continue;
+            }
+            double inp,outp;
+            if(!p.ContainsKey("input_cost_per_token") || !TryParseDoubleObj(p["input_cost_per_token"],out inp))continue;
+            if(!p.ContainsKey("output_cost_per_token") || !TryParseDoubleObj(p["output_cost_per_token"],out outp))continue;
+            if(inp<0 || outp<0 || inp>1 || outp>1)continue;
+            double hit=inp;
+            double parsedHit;
+            if(p.ContainsKey("cache_read_input_token_cost") && TryParseDoubleObj(p["cache_read_input_token_cost"],out parsedHit) && parsedHit>=0 && parsedHit<=1) {
+                hit=parsedHit;
+            }
+            double inM=Math.Round(inp*1e6,6);
+            double hitM=Math.Round(hit*1e6,6);
+            double outM=Math.Round(outp*1e6,6);
+            if(!models.ContainsKey(id)) models[id]=new[]{inM,hitM,outM};
+        }
+        return models.Count>=50?models:null;
+    }
+    static string DownloadOnlinePrices() {
+        Dictionary<string,double[]> models=null;
+        string source=null;
+        try {
+            string raw=HttpGetUtf8("https://openrouter.ai/api/v1/models",10000);
+            models=ParseOpenRouterCatalog(raw);
+            if(models!=null) source="OpenRouter";
+        } catch {}
+        if(models==null) {
+            try {
+                string raw=HttpGetUtf8("https://cdn.jsdelivr.net/gh/BerriAI/litellm@main/model_prices_and_context_window.json",10000);
+                models=ParseLiteLlmCatalog(raw);
+                if(models!=null) source="LiteLLM (jsDelivr)";
+            } catch {}
+        }
+        if(models==null) {
+            try {
+                string raw=HttpGetUtf8("https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",10000);
+                models=ParseLiteLlmCatalog(raw);
+                if(models!=null) source="LiteLLM (GitHub)";
+            } catch {}
+        }
+        if(models==null || string.IsNullOrEmpty(source))return null;
+        var utcNow=DateTime.UtcNow;
+        var epoch=new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc);
+        long unixSec=(long)(utcNow-epoch).TotalSeconds;
+        var payload=new Dictionary<string,object> {
+            {"source",source},
+            {"updated",utcNow.AddHours(8).ToString("yyyy-MM-dd HH:mm:ss",inv)},
+            {"updatedUtc",unixSec},
+            {"count",models.Count},
+            {"models",models}
+        };
+        return new JavaScriptSerializer {MaxJsonLength=64000000}.Serialize(payload);
+    }
+    void ApplyOnlinePriceMeta(string json) {
+        try {
+            var root=new JavaScriptSerializer {MaxJsonLength=64000000}.DeserializeObject(json) as IDictionary<string,object>;
+            if(root==null)return;
+            string src=root.ContainsKey("source")?root["source"] as string:"";
+            string upd=root.ContainsKey("updated")?root["updated"] as string:"";
+            double cntD=0, utcD=0;
+            if(root.ContainsKey("count")) TryParseDoubleObj(root["count"],out cntD);
+            if(root.ContainsKey("updatedUtc")) TryParseDoubleObj(root["updatedUtc"],out utcD);
+            if(cntD>0) priceCount=(int)cntD;
+            if(!string.IsNullOrEmpty(src)) priceSource=src;
+            DateTime parsedLocal;
+            if(!string.IsNullOrEmpty(upd) && DateTime.TryParseExact(upd,"yyyy-MM-dd HH:mm:ss",inv,System.Globalization.DateTimeStyles.None,out parsedLocal)) {
+                priceUpdatedLocal=parsedLocal;
+            }
+            if(utcD>0) {
+                priceUpdatedUtc=new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc).AddSeconds(utcD);
+            }
+        } catch {}
+    }
+    void LoadOnlinePrices() {
+        try {
+            if(File.Exists(onlinePricesFile)) {
+                ApplyOnlinePriceMeta(File.ReadAllText(onlinePricesFile,Encoding.UTF8));
+                if(priceCount>0 && priceUpdatedUtc>DateTime.MinValue) {
+                    var age=DateTime.UtcNow-priceUpdatedUtc;
+                    if(age<TimeSpan.FromHours(24) && age>TimeSpan.FromHours(-1)) {
+                        nextPriceFetch=priceUpdatedUtc.AddHours(24);
+                    }
+                }
+            }
+        } catch(IOException){} catch(UnauthorizedAccessException){}
+    }
+    void ShowPriceStatus() {
+        if(priceRefreshBtn!=null) {
+            priceRefreshBtn.Content=fetchingPrices?"更新中…":"更新价目表";
+            priceRefreshBtn.IsEnabled=!fetchingPrices;
+            priceRefreshBtn.Opacity=fetchingPrices?0.6:1.0;
+        }
+        if(priceInfo==null)return;
+        if(fetchingPrices) {
+            priceInfo.Text="正在拉取在线模型价目表…";
+            priceInfo.Foreground=ColorOf(mint);
+        } else if(priceCount>0) {
+            string upd=priceUpdatedLocal>DateTime.MinValue?priceUpdatedLocal.ToString("yyyy-MM-dd HH:mm:ss"):"";
+            priceInfo.Text=String.Format("已收录 {0} 个模型  ·  {1}{2}{3}",
+                priceCount,
+                string.IsNullOrEmpty(priceSource)?"在线源":priceSource,
+                string.IsNullOrEmpty(upd)?"":"  ·  "+upd,
+                priceFetchFailed?"  ·  更新失败，已沿用缓存":"");
+            priceInfo.Foreground=ColorOf(priceFetchFailed?"#FFBA78":mint);
+        } else {
+            priceInfo.Text=priceFetchFailed?"在线价目表暂不可用（可点击右侧重试或使用自定义单价）":"尚未拉取在线价目表（点击右侧立即获取）";
+            priceInfo.Foreground=ColorOf(priceFetchFailed?"#FFBA78":muted);
+        }
+    }
+    async void FetchPrices(bool force) {
+        if(fetchingPrices || (!force && DateTime.UtcNow<nextPriceFetch))return;
+        fetchingPrices=true;
+        priceFetchFailed=false;
+        ShowPriceStatus();
+        string data=null;
+        try {data=await System.Threading.Tasks.Task.Run(new Func<string>(DownloadOnlinePrices));} catch {}
+        fetchingPrices=false;
+        if(quit)return;
+        if(string.IsNullOrEmpty(data)) {
+            priceFetchFailed=true;
+            nextPriceFetch=DateTime.UtcNow.AddMinutes(10);
+            ShowPriceStatus();
+            return;
+        }
+        try {
+            SaveAtomic(onlinePricesFile,data);
+        } catch(IOException){} catch(UnauthorizedAccessException){}
+        ApplyOnlinePriceMeta(data);
+        priceFetchFailed=false;
+        nextPriceFetch=DateTime.UtcNow.AddHours(24);
+        ShowPriceStatus();
+        if(busy) rescanAfterBusy=true;
+        else RefreshData();
+    }
+    Dictionary<string,double[]> LoadCustomPrices() {
+        var map=new Dictionary<string,double[]>(StringComparer.OrdinalIgnoreCase);
+        try {
+            if(File.Exists(customPricesFile)) {
+                var raw=new JavaScriptSerializer().DeserializeObject(File.ReadAllText(customPricesFile,Encoding.UTF8)) as IDictionary<string,object>;
+                if(raw!=null) {
+                    foreach(var kv in raw) {
+                        string k=kv.Key==null?"":kv.Key.Trim().ToLowerInvariant();
+                        if(k.Length==0)continue;
+                        var arrObj=kv.Value as System.Collections.IEnumerable;
+                        if(arrObj==null)continue;
+                        var vals=new List<double>();
+                        foreach(var el in arrObj) {
+                            double d;
+                            if(TryParseDoubleObj(el,out d) && d>=0) vals.Add(d);
+                        }
+                        if(vals.Count==3) map[k]=vals.ToArray();
+                    }
+                }
+            }
+        } catch {}
+        return map;
+    }
+    bool SaveCustomPrices(Dictionary<string,double[]> map) {
+        try {
+            if(map.Count==0) {
+                if(File.Exists(customPricesFile)) File.Delete(customPricesFile);
             } else {
-                priceRows.Children.Add(new Border{Height=1,Background=ColorOf("#1C283B")});
-                priceRows.Children.Add(g);
+                string json=new JavaScriptSerializer().Serialize(map);
+                SaveAtomic(customPricesFile,json);
             }
-        };
-        addPriceRow(new[]{"模型","普通输入","缓存读取","输出"},true);
-        addPriceRow(new[]{"GPT-6.3 / 6.2 Astra","8","0.4","40"},false);
-        addPriceRow(new[]{"GPT-6.2 Sol","2","0.1","10"},false);
-        addPriceRow(new[]{"Gemini 4 Hydrogen","1.5","0.075","7.5"},false);
-        addPriceRow(new[]{"Gemini 4 Neon","3","0.15","15"},false);
-        addPriceRow(new[]{"Gemini 4 Carbon","4","0.2","20"},false);
-        addPriceRow(new[]{"DeepSeek Flash","0.15","0.003","0.6"},false);
-        addPriceRow(new[]{"DeepSeek V4 Pro","0.66","0.022","1.98"},false);
+            return true;
+        } catch(Exception e) {
+            MessageBox.Show("无法保存自定义单价："+e.Message);
+            return false;
+        }
+    }
+    static string FmtRate(double v) {
+        if(v==0)return "0";
+        if(v>=1)return v.ToString("0.###",inv);
+        return v.ToString("0.######",inv);
+    }
+    void Settings() { Settings(false,null); }
+    void Settings(bool startCustomTab,string prefillModel) {
+        OpenModal(560);
+        Action<bool,string> render=null;
+        render=(customTab,prefill)=>{
+            priceInfo=null;
+            priceRefreshBtn=null;
+            sheet.Children.Clear();
+            var title=Columns(1,0);
+            Put(title,0,Text("计价与价目表",18,soft,true));
+            var cancel=Tile("×",ClosePicker,false,"Transparent",muted,8);
+            cancel.Width=30;cancel.Height=30;cancel.FontSize=18;
+            Put(title,1,cancel);
+            sheet.Children.Add(title);
 
-        var priceBox=new Border {
-            Background=ColorOf("#0F1724"),
-            BorderBrush=ColorOf("#26354A"),
-            BorderThickness=new Thickness(1),
-            CornerRadius=new CornerRadius(12),
-            Child=priceRows
-        };
-        sheet.Children.Add(priceBox);
+            var tabGrid=new System.Windows.Controls.Primitives.UniformGrid{Columns=2};
+            var bOverview=Tile("汇率与价目表",()=>{if(customTab)render(false,null);},!customTab,"Transparent",!customTab?bg:muted,7);
+            bOverview.Margin=new Thickness(2);bOverview.Height=29;
+            var bCustom=Tile("自定义单价",()=>{if(!customTab)render(true,prefill);},customTab,"Transparent",customTab?bg:muted,7);
+            bCustom.Margin=new Thickness(2);bCustom.Height=29;
+            tabGrid.Children.Add(bOverview);tabGrid.Children.Add(bCustom);
+            sheet.Children.Add(new Border {
+                Background=ColorOf("#0D141F"),BorderBrush=ColorOf("#243247"),BorderThickness=new Thickness(1),
+                CornerRadius=new CornerRadius(10),Padding=new Thickness(3),Margin=new Thickness(0,10,0,10),Child=tabGrid
+            });
 
-        var note=Text("DeepSeek 北京时间周一至周五 9–12、14–18 时按两倍计。含 GPT 长上下文加价，按 30 分钟缓存写入估算。自动审核不计费；未定价模型只统计用量，工具费及订阅费另计。",11.5,muted);
-        note.TextWrapping=TextWrapping.Wrap;
-        note.LineHeight=18;
-        note.Margin=new Thickness(0,12,0,0);
-        sheet.Children.Add(note);
-        cancel.Focus();
+            if(!customTab) {
+                // 卡片 1：汇率
+                var rateCardContent=new StackPanel();
+                var top=Columns(1,0);
+                Put(top,0,Text("美元兑人民币  ·  自动更新",13.5,soft,true));
+                var refreshBtn=Btn("更新汇率",()=>FetchRate(true),8);
+                refreshBtn.Background=ColorOf("#223045");
+                refreshBtn.BorderBrush=ColorOf("#364964");
+                refreshBtn.BorderThickness=new Thickness(1);
+                refreshBtn.Padding=new Thickness(12,4,12,4);
+                refreshBtn.FontSize=12;
+                Put(top,1,refreshBtn);
+                rateCardContent.Children.Add(top);
+
+                rateInfo=NumText("",13,mint,true);
+                rateInfo.Margin=new Thickness(0,6,0,4);
+                rateCardContent.Children.Add(rateInfo);
+                ShowRate();
+                rateCardContent.Children.Add(Text("新浪财经 · 在岸人民币 · 每 5 分钟查询，断网时沿用上次报价",11,dim));
+
+                sheet.Children.Add(new Border {
+                    Background=ColorOf("#0F1724"),
+                    BorderBrush=ColorOf("#26354A"),
+                    BorderThickness=new Thickness(1),
+                    CornerRadius=new CornerRadius(12),
+                    Padding=new Thickness(12,10,12,10),
+                    Margin=new Thickness(0,0,0,9),
+                    Child=rateCardContent
+                });
+
+                // 卡片 2：在线模型价目表
+                var priceCardContent=new StackPanel();
+                var pTop=Columns(1,0);
+                Put(pTop,0,Text("在线模型价目表  ·  自动更新",13.5,soft,true));
+                priceRefreshBtn=Btn("更新价目表",()=>FetchPrices(true),8);
+                priceRefreshBtn.Background=ColorOf("#223045");
+                priceRefreshBtn.BorderBrush=ColorOf("#364964");
+                priceRefreshBtn.BorderThickness=new Thickness(1);
+                priceRefreshBtn.Padding=new Thickness(12,4,12,4);
+                priceRefreshBtn.FontSize=12;
+                Put(pTop,1,priceRefreshBtn);
+                priceCardContent.Children.Add(pTop);
+
+                priceInfo=NumText("",12.5,mint,true);
+                priceInfo.Margin=new Thickness(0,6,0,4);
+                priceCardContent.Children.Add(priceInfo);
+                ShowPriceStatus();
+                priceCardContent.Children.Add(Text("每 24 小时自动更新并缓存在本地 · 仅下载公开报价，不上传任何日志",11,dim));
+
+                sheet.Children.Add(new Border {
+                    Background=ColorOf("#0F1724"),
+                    BorderBrush=ColorOf("#26354A"),
+                    BorderThickness=new Thickness(1),
+                    CornerRadius=new CornerRadius(12),
+                    Padding=new Thickness(12,10,12,10),
+                    Margin=new Thickness(0,0,0,10),
+                    Child=priceCardContent
+                });
+
+                // 单价表（自定义 + 在线匹配 + 内置）
+                var priceTitle=Columns(1,0);
+                priceTitle.Margin=new Thickness(0,0,0,6);
+                Put(priceTitle,0,Text("当前生效单价",13.5,soft,true));
+                Put(priceTitle,1,Text("单位：美元 / 百万 Token",11,muted));
+                sheet.Children.Add(priceTitle);
+
+                var priceRows=new StackPanel();
+                Action<string,string,string,string,string,string,string,string,bool> addPriceRow=(label,badge,bBg,bFg,tip,cIn,cHit,cOut,isHeader)=>{
+                    var g=Columns(2.05,.68,.68,.68);
+                    g.Margin=new Thickness(12,isHeader?7:5,14,isHeader?7:5);
+                    if(isHeader) {
+                        Put(g,0,Text(label,11,muted,true));
+                    } else {
+                        var nameWrap=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+                        var mTb=Text(label,11.5,soft,true);
+                        mTb.MaxWidth=200;
+                        if(!string.IsNullOrEmpty(tip)) mTb.ToolTip=tip;
+                        nameWrap.Children.Add(mTb);
+                        if(!string.IsNullOrEmpty(badge)) {
+                            var p=Pill(badge,bBg,bFg,null,9.5);
+                            p.Padding=new Thickness(5,1,5,1);
+                            p.Margin=new Thickness(6,0,0,0);
+                            if(!string.IsNullOrEmpty(tip)) p.ToolTip=tip;
+                            nameWrap.Children.Add(p);
+                        }
+                        Put(g,0,nameWrap);
+                    }
+                    string[] nums={cIn,cHit,cOut};
+                    for(int i=0;i<3;i++) {
+                        var tb=isHeader?Text(nums[i],11,muted,true):NumText(nums[i],11.5,muted,false);
+                        tb.TextAlignment=TextAlignment.Right;
+                        Put(g,i+1,tb);
+                    }
+                    if(isHeader) {
+                        priceRows.Children.Add(new Border{Background=ColorOf("#141F2F"),CornerRadius=new CornerRadius(8,8,0,0),Child=g});
+                    } else {
+                        priceRows.Children.Add(new Border{Height=1,Background=ColorOf("#1C283B")});
+                        priceRows.Children.Add(g);
+                    }
+                };
+                addPriceRow("模型","","","","","普通输入","缓存读取","输出",true);
+
+                var customMap=LoadCustomPrices();
+                foreach(var kv in customMap.OrderBy(x=>x.Key)) {
+                    addPriceRow(kv.Key,"自定义","#1C2E3F","#78B7FF","手动自定义单价（最高优先级）",FmtRate(kv.Value[0]),FmtRate(kv.Value[1]),FmtRate(kv.Value[2]),false);
+                }
+                var onlineHitKeys=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if(report!=null && report.modelPricing!=null) {
+                    foreach(var kv in report.modelPricing.Where(x=>x.Value!=null && x.Value.source=="online" && x.Value.rate!=null && x.Value.rate.Length==3).OrderBy(x=>x.Key)) {
+                        onlineHitKeys.Add(kv.Key);
+                        addPriceRow(kv.Key,"在线","#142B28",mint,"在线匹配来源："+kv.Value.matched,FmtRate(kv.Value.rate[0]),FmtRate(kv.Value.rate[1]),FmtRate(kv.Value.rate[2]),false);
+                    }
+                }
+                Func<string[],bool> coveredByOnlineOrCustom=names=>names.Any(n=>onlineHitKeys.Contains(n) || customMap.ContainsKey(n));
+                if(!customMap.ContainsKey("deepseek-flash")) {
+                    addPriceRow("DeepSeek Flash","内置","#1D2636",muted,"内置规则（官方工作日峰谷 2x）","0.15","0.003","0.6",false);
+                }
+                if(!customMap.ContainsKey("deepseek-v4-pro")) {
+                    addPriceRow("DeepSeek V4 Pro","内置","#1D2636",muted,"内置规则（官方工作日峰谷 2x）","0.66","0.022","1.98",false);
+                }
+                if(!coveredByOnlineOrCustom(new[]{"gpt-6.3-astra","gpt-6.2-astra"}))
+                    addPriceRow("GPT-6.3 / 6.2 Astra","兜底","#1D2636",muted,"内置离线兜底（含长上下文加价）","8","0.4","40",false);
+                if(!coveredByOnlineOrCustom(new[]{"gpt-6.2-sol","gpt-6.1-sol","gpt-6-sol"}))
+                    addPriceRow("GPT-6.2 Sol","兜底","#1D2636",muted,"内置离线兜底","2","0.1","10",false);
+                if(!coveredByOnlineOrCustom(new[]{"gemini-4-hydrogen"}))
+                    addPriceRow("Gemini 4 Hydrogen","兜底","#1D2636",muted,"内置离线兜底","1.5","0.075","7.5",false);
+                if(!coveredByOnlineOrCustom(new[]{"gemini-4-neon"}))
+                    addPriceRow("Gemini 4 Neon","兜底","#1D2636",muted,"内置离线兜底","3","0.15","15",false);
+                if(!coveredByOnlineOrCustom(new[]{"gemini-4-carbon"}))
+                    addPriceRow("Gemini 4 Carbon","兜底","#1D2636",muted,"内置离线兜底","4","0.2","20",false);
+
+                var priceSv=new ScrollViewer {
+                    Content=priceRows,MaxHeight=195,
+                    VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled
+                };
+                priceRows.Margin=new Thickness(0,0,4,0);
+                ApplyDarkScrollBar(priceSv);
+                sheet.Children.Add(new Border {
+                    Background=ColorOf("#0F1724"),
+                    BorderBrush=ColorOf("#26354A"),
+                    BorderThickness=new Thickness(1),
+                    CornerRadius=new CornerRadius(12),
+                    Child=priceSv
+                });
+
+                var note=Text("优先级：自定义单价 > 在线价目表（随官方调价自动更新） > 内置离线兜底；DeepSeek 保留官方工作日峰谷 2 倍规则，GPT 含长上下文加价。",11,muted);
+                note.TextWrapping=TextWrapping.Wrap;
+                note.LineHeight=17;
+                note.Margin=new Thickness(0,10,0,0);
+                sheet.Children.Add(note);
+            } else {
+                var help=Text("为未定价或内部代号模型设置单价（美元 / 百万 Token），优先级高于内置规则和在线价目表。",12,muted);
+                help.TextWrapping=TextWrapping.Wrap;
+                help.Margin=new Thickness(0,0,0,10);
+                sheet.Children.Add(help);
+
+                var customMap=LoadCustomPrices();
+                var listPanel=new StackPanel();
+                if(customMap.Count==0) {
+                    listPanel.Children.Add(new Border {
+                        Background=ColorOf("#0F1724"),BorderBrush=ColorOf("#223045"),BorderThickness=new Thickness(1),
+                        CornerRadius=new CornerRadius(10),Padding=new Thickness(12),
+                        Child=Text("暂未设置自定义单价，可在下方填写模型名称与单价。",12,dim)
+                    });
+                } else {
+                    foreach(var kv in customMap.OrderBy(x=>x.Key)) {
+                        string mKey=kv.Key;
+                        double[] rt=kv.Value;
+                        var row=Columns(1,0,0);
+                        var nameTb=Text(mKey,12.5,soft,true);nameTb.ToolTip=mKey;
+                        Put(row,0,nameTb);
+                        var valTb=NumText(String.Format("${0} / ${1} / ${2}",FmtRate(rt[0]),FmtRate(rt[1]),FmtRate(rt[2])),11.5,mint);
+                        valTb.Margin=new Thickness(10,0,10,0);
+                        valTb.ToolTip="普通输入 / 缓存读取 / 输出（美元 / 百万 Token）";
+                        Put(row,1,valTb);
+                        var del=Tile("删除",()=>{
+                            var cur=LoadCustomPrices();
+                            cur.Remove(mKey);
+                            if(!SaveCustomPrices(cur))return;
+                            RefreshData();
+                            render(true,null);
+                        },false,"#2A2129","#F293AE",6);
+                        del.Width=48;del.Height=25;del.FontSize=11;
+                        Put(row,2,del);
+                        listPanel.Children.Add(new Border {
+                            Background=ColorOf("#141E2D"),BorderBrush=ColorOf("#26354B"),BorderThickness=new Thickness(1),
+                            CornerRadius=new CornerRadius(9),Padding=new Thickness(10,6,8,6),Margin=new Thickness(0,0,0,6),
+                            Child=row
+                        });
+                    }
+                }
+                var sv=new ScrollViewer {
+                    Content=listPanel,MaxHeight=125,
+                    VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
+                    Margin=new Thickness(0,0,-8,0)
+                };
+                listPanel.Margin=new Thickness(0,0,8,0);
+                ApplyDarkScrollBar(sv);
+                sheet.Children.Add(sv);
+
+                sheet.Children.Add(new Border{Height=1,Background=ColorOf("#29374B"),Margin=new Thickness(0,10,0,10)});
+
+                var modelBox=new TextBox {
+                    Text=prefill ?? "",
+                    Background=ColorOf("#0F1724"),Foreground=ColorOf(ink),CaretBrush=ColorOf(mint),
+                    BorderBrush=ColorOf("#2A3B52"),BorderThickness=new Thickness(1),
+                    Padding=new Thickness(8,5,8,5),FontSize=12.5,VerticalContentAlignment=VerticalAlignment.Center,
+                    ToolTip="输入与模型明细表一致的模型名称（不区分大小写）"
+                };
+
+                // 未定价快捷填充胶囊
+                if(report!=null && report.modelPricing!=null && report.rows!=null) {
+                    var missingList=report.rows
+                        .Where(r=>r.missing>0 && !string.Equals(r.model,"unknown",StringComparison.OrdinalIgnoreCase))
+                        .GroupBy(r=>r.model,StringComparer.OrdinalIgnoreCase)
+                        .OrderByDescending(g=>g.Sum(x=>x.missing))
+                        .Select(g=>g.Key).Take(6).ToList();
+                    if(missingList.Count>0) {
+                        var chipLbl=Text("未定价快捷填充",11,muted);
+                        chipLbl.Margin=new Thickness(0,0,0,6);
+                        sheet.Children.Add(chipLbl);
+                        var wrap=new WrapPanel{Margin=new Thickness(0,0,0,10)};
+                        foreach(string mn in missingList) {
+                            string targetName=mn;
+                            var chip=Pill(targetName,"#2B2318","#FFBA78","#463823",10.5);
+                            chip.Margin=new Thickness(0,0,6,5);
+                            chip.Cursor=System.Windows.Input.Cursors.Hand;
+                            chip.ToolTip="点击填入下方模型名称";
+                            chip.MouseLeftButtonUp+=(s,e)=>{modelBox.Text=targetName;modelBox.Focus();modelBox.CaretIndex=modelBox.Text.Length;};
+                            wrap.Children.Add(chip);
+                        }
+                        sheet.Children.Add(wrap);
+                    }
+                }
+
+                var rName=Columns(0,1);rName.Margin=new Thickness(0,0,0,8);
+                var lName=Text("模型名称",12.5,muted);lName.Width=74;Put(rName,0,lName);
+                Put(rName,1,modelBox);
+                sheet.Children.Add(rName);
+
+                var rPrices=Columns(0,1,1,1);rPrices.Margin=new Thickness(0,0,0,10);
+                var lPrices=Text("$/1M 单价",12.5,muted);lPrices.Width=74;lPrices.VerticalAlignment=VerticalAlignment.Bottom;lPrices.Margin=new Thickness(0,0,0,6);
+                Put(rPrices,0,lPrices);
+                Func<string,string,TextBox> makeNumField=(caption,hint)=>{
+                    var tb=new TextBox {
+                        Background=ColorOf("#0F1724"),Foreground=ColorOf(ink),CaretBrush=ColorOf(mint),
+                        BorderBrush=ColorOf("#2A3B52"),BorderThickness=new Thickness(1),
+                        Padding=new Thickness(8,5,8,5),FontSize=12.5,VerticalContentAlignment=VerticalAlignment.Center,
+                        ToolTip=hint
+                    };
+                    var sp=new StackPanel{Margin=new Thickness(0,0,8,0)};
+                    var cap=Text(caption,11,muted);cap.Margin=new Thickness(2,0,0,4);
+                    sp.Children.Add(cap);sp.Children.Add(tb);
+                    return tb;
+                };
+                var inBox=makeNumField("普通输入","每百万非缓存输入 Token 价格（USD）");
+                var hitBox=makeNumField("缓存读取","留空默认同普通输入（USD / 1M）");
+                var outBox=makeNumField("输出","每百万输出 Token 价格（USD）");
+                Put(rPrices,1,(UIElement)inBox.Parent);
+                Put(rPrices,2,(UIElement)hitBox.Parent);
+                ((StackPanel)outBox.Parent).Margin=new Thickness(0);
+                Put(rPrices,3,(UIElement)outBox.Parent);
+                sheet.Children.Add(rPrices);
+
+                if(!string.IsNullOrEmpty(prefill)) {
+                    double[] existing;
+                    if(customMap.TryGetValue(prefill.Trim().ToLowerInvariant(),out existing)) {
+                        inBox.Text=FmtRate(existing[0]);
+                        hitBox.Text=FmtRate(existing[1]);
+                        outBox.Text=FmtRate(existing[2]);
+                    }
+                }
+
+                var foot=Columns(1,0);
+                var tipMsg=Text("保存后将立即重新计算费用",11.5,muted);
+                Put(foot,0,tipMsg);
+                var saveBtn=Tile("保存并重算",()=>{
+                    string m=modelBox.Text.Trim().ToLowerInvariant();
+                    if(m.Length==0){tipMsg.Text="请输入模型名称";tipMsg.Foreground=ColorOf("#FFBA78");modelBox.Focus();return;}
+                    double inV, hitV, outV;
+                    if(!double.TryParse(inBox.Text.Trim(),System.Globalization.NumberStyles.Float,inv,out inV) || inV<0 || double.IsNaN(inV) || double.IsInfinity(inV)) {
+                        tipMsg.Text="请输入有效的普通输入单价";tipMsg.Foreground=ColorOf("#FFBA78");inBox.Focus();return;
+                    }
+                    string hitTxt=hitBox.Text.Trim();
+                    if(hitTxt.Length==0) hitV=inV;
+                    else if(!double.TryParse(hitTxt,System.Globalization.NumberStyles.Float,inv,out hitV) || hitV<0 || double.IsNaN(hitV) || double.IsInfinity(hitV)) {
+                        tipMsg.Text="请输入有效的缓存读取单价";tipMsg.Foreground=ColorOf("#FFBA78");hitBox.Focus();return;
+                    }
+                    if(!double.TryParse(outBox.Text.Trim(),System.Globalization.NumberStyles.Float,inv,out outV) || outV<0 || double.IsNaN(outV) || double.IsInfinity(outV)) {
+                        tipMsg.Text="请输入有效的输出单价";tipMsg.Foreground=ColorOf("#FFBA78");outBox.Focus();return;
+                    }
+                    var cur=LoadCustomPrices();
+                    cur[m]=new[]{Math.Round(inV,6),Math.Round(hitV,6),Math.Round(outV,6)};
+                    if(!SaveCustomPrices(cur))return;
+                    RefreshData();
+                    render(true,null);
+                },true,"Transparent",bg,8);
+                saveBtn.Width=96;saveBtn.Height=34;
+                Put(foot,1,saveBtn);
+                sheet.Children.Add(foot);
+            }
+            cancel.Focus();
+        };
+        render(startCustomTab,prefillModel);
     }
     Dictionary<string,string> LoadPathOverrides() {
         var map=new Dictionary<string,string>();
@@ -888,6 +1413,7 @@ partial class Meter : Window {
     }
     void RefreshData() {
         FetchRate(false);
+        FetchPrices(false);
         if(busy && DateTime.UtcNow-started<TimeSpan.FromSeconds(90))return;
         try {
             if(busy || worker==null || worker.HasExited) {
@@ -904,6 +1430,8 @@ partial class Meter : Window {
                 info.EnvironmentVariables.Remove("NODE_OPTIONS");
                 info.EnvironmentVariables["TOKENFLOW_CONFIG"]=pathsFile;
                 info.EnvironmentVariables["TOKENFLOW_CUSTOM"]=customPlatformsFile;
+                info.EnvironmentVariables["TOKENFLOW_ONLINE_PRICES"]=onlinePricesFile;
+                info.EnvironmentVariables["TOKENFLOW_CUSTOM_PRICES"]=customPricesFile;
                 var proc=Process.Start(info);
                 worker=proc;
                 proc.OutputDataReceived+=(s,e)=>{
@@ -925,6 +1453,10 @@ partial class Meter : Window {
                         report=data;
                         lastUpdate=Now;
                         DisplayReport();
+                        if(rescanAfterBusy) {
+                            rescanAfterBusy=false;
+                            RefreshData();
+                        }
                     }));
                 };
                 proc.BeginOutputReadLine();proc.BeginErrorReadLine();
@@ -1072,6 +1604,20 @@ partial class Meter : Window {
         tip.Children.Add(sumRow);
         return tip;
     }
+    static void ComputeHeatThresholds(List<double> positives,out double t1,out double t2,out double t3) {
+        t1=t2=t3=0;
+        if(positives.Count==0)return;
+        positives.Sort();
+        double maxPos=positives[positives.Count-1];
+        if(positives.Count>=4) {
+            t1=positives[(int)((positives.Count-1)*0.25)];
+            t2=positives[(int)((positives.Count-1)*0.50)];
+            t3=positives[(int)((positives.Count-1)*0.75)];
+        }
+        if(t1<=0 || t1>=t3) {
+            t1=maxPos*0.25;t2=maxPos*0.50;t3=maxPos*0.75;
+        }
+    }
     Border Chart(List<Row> rows,List<Row> allIncluded,DateTime from,DateTime today) {
         var box=new StackPanel();
         var top=Columns(0,0,1,0,0);
@@ -1084,8 +1630,14 @@ partial class Meter : Window {
         bool responses=OnlyQoder() && !rows.Any(r=>r.total>0) && (!chartHeatmap || !allIncluded.Any(r=>r.total>0));
         bool money=chartMoney && !responses;
 
+        bool isDayHeat=hourly;
+        bool isWeekHeat=!monthly && !isDayHeat && days>=2 && days<=7;
+        bool isMonthHeat=scope==2 || (scope==4 && selectedMode==1) || (!monthly && !isDayHeat && !isWeekHeat && days>=8 && days<=45);
         DateTime heatEnd=(scope==4 && selectedMode==2)?today:Now.Date;
-        string heatSpanLabel=(scope==4 && selectedMode==2)?heatEnd.ToString("yyyy 年"):"近一年";
+        string heatSpanLabel=isDayHeat?(from==Now.Date?"今日":from.ToString("MM/dd"))+" · 每格 6 分钟":
+            isWeekHeat?(scope==1?"本周":days+" 天")+" · 每格 1 小时":
+            isMonthHeat?((scope==2 || (scope==4 && selectedMode==1))?from.ToString("M 月"):days+" 天")+" · 每格 3 小时":
+            ((scope==4 && selectedMode==2)?heatEnd.ToString("yyyy 年"):"近一年");
 
         var data=new double[count,pCount];
         foreach(var r in rows) {
@@ -1171,109 +1723,340 @@ partial class Meter : Window {
         box.Children.Add(top);
 
         if(chartHeatmap) {
-            DateTime gridStart=heatEnd.AddDays(-(int)heatEnd.DayOfWeek-52*7);
-            var heatSource=(filterKey!=null)?allIncluded.Where(r=>r.platform==filterKey):allIncluded;
-            var dayMap=new Dictionary<string,double[]>();
-            foreach(var r in heatSource) {
-                int pIdx=IndexOfPlatform(r.platform);
-                if(pIdx<0)continue;
-                string dKey=r.hour.Substring(0,10);
-                double[] arr;
-                if(!dayMap.TryGetValue(dKey,out arr)) {arr=new double[pCount];dayMap[dKey]=arr;}
-                arr[pIdx]+=responses?r.calls:money?r.cost:r.total;
-            }
-            var positives=new List<double>();
-            int activeDays=0;
-            double heatTotal=0;
-            for(DateTime d=gridStart;d<=heatEnd;d=d.AddDays(1)) {
-                double[] arr;
-                if(dayMap.TryGetValue(d.ToString("yyyy-MM-dd"),out arr)) {
-                    double s=arr.Sum();
-                    if(s>0){positives.Add(s);activeDays++;heatTotal+=s;}
-                }
-            }
-            positives.Sort();
-            double t1=0,t2=0,t3=0;
-            if(positives.Count>0) {
-                double maxPos=positives[positives.Count-1];
-                if(positives.Count>=4) {
-                    t1=positives[(int)((positives.Count-1)*0.25)];
-                    t2=positives[(int)((positives.Count-1)*0.50)];
-                    t3=positives[(int)((positives.Count-1)*0.75)];
-                }
-                if(t1<=0 || t1>=t3) {
-                    t1=maxPos*0.25;t2=maxPos*0.50;t3=maxPos*0.75;
-                }
-            }
             string[] heatColors={"#151E2C","#113D36","#1C6B5B","#32A88E","#59E1C0"};
             string[] weekNames={"周日","周一","周二","周三","周四","周五","周六"};
-            const double cell=13,step=16,leftW=34,topH=18;
-            var canvas=new Canvas{Width=leftW+53*step-3,Height=topH+7*step-3};
+            var heatSource=(filterKey!=null)?allIncluded.Where(r=>r.platform==filterKey):allIncluded;
+            Canvas canvas=null;
+            string footSummary="";
+            double t1,t2,t3;
 
-            int lastMonth=-1;
-            double lastLabelX=-100;
-            for(int col=0;col<53;col++) {
-                DateTime weekStart=gridStart.AddDays(col*7);
-                if(weekStart>heatEnd)break;
-                int m=weekStart.Month;
-                bool showMonth=(col==0) || (m!=lastMonth);
-                if(col==0) {
-                    DateTime nextWeek=gridStart.AddDays(7);
-                    if(nextWeek.Month!=m && step<36) showMonth=false;
-                }
-                double x=leftW+col*step;
-                if(showMonth && x-lastLabelX>=36) {
-                    var ml=Text(m+"月",10.5,muted);
-                    Canvas.SetLeft(ml,x);Canvas.SetTop(ml,0);
-                    canvas.Children.Add(ml);
-                    lastLabelX=x;
-                }
-                lastMonth=m;
-            }
-            for(int row=0;row<7;row++) {
-                if(row!=1 && row!=3 && row!=5)continue;
-                var wl=Text(weekNames[row],10.5,muted);
-                Canvas.SetLeft(wl,0);Canvas.SetTop(wl,topH+row*step-1);
-                canvas.Children.Add(wl);
-            }
-            for(int col=0;col<53;col++) {
-                for(int row=0;row<7;row++) {
-                    DateTime date=gridStart.AddDays(col*7+row);
-                    if(date>heatEnd)continue;
-                    string dKey=date.ToString("yyyy-MM-dd");
-                    double[] arr;
-                    double val=dayMap.TryGetValue(dKey,out arr)?arr.Sum():0;
-                    int lvl=val<=0?0:val<=t1?1:val<=t2?2:val<=t3?3:4;
-                    bool picked=scope==4 && selectedMode==0 && selectedStart==date;
-                    var normalBorder=ColorOf(picked?"#F2F5F9":lvl==0?"#1E2A3C":heatColors[lvl]);
-                    var sq=new Border {
-                        Width=cell,Height=cell,
-                        CornerRadius=new CornerRadius(2.5),
-                        Background=ColorOf(heatColors[lvl]),
-                        BorderBrush=normalBorder,
-                        BorderThickness=new Thickness(picked?1.5:1)
-                    };
-                    if(val>0) {
-                        sq.Cursor=System.Windows.Input.Cursors.Hand;
-                        DateTime pickedDate=date;
-                        sq.MouseLeftButtonUp+=(s,e)=>{
-                            selectedMode=0;selectedStart=selectedEnd=pickedDate;scope=4;DisplayReport();
-                        };
-                        sq.ToolTip=ChartTooltip(date.ToString("yyyy/MM/dd")+" · "+weekNames[row],arr,val,responses,money);
-                    } else {
-                        sq.ToolTip=Text(date.ToString("yyyy/MM/dd")+" · "+weekNames[row]+"\n当日暂无用量",11.5,muted);
+            if(isDayHeat) {
+                string targetDay=from.ToString("yyyy-MM-dd");
+                var slotMap=new double[240,pCount];
+                if(report.slices!=null) {
+                    foreach(var sl in report.slices) {
+                        if(sl.day!=targetDay || !visible.Contains(sl.platform) || (filterKey!=null && sl.platform!=filterKey))continue;
+                        if(sl.slot<0 || sl.slot>=240)continue;
+                        int pIdx=IndexOfPlatform(sl.platform);
+                        if(pIdx>=0) slotMap[sl.slot,pIdx]+=responses?sl.calls:money?sl.cost:sl.total;
                     }
-                    ToolTipService.SetInitialShowDelay(sq,60);
-                    sq.MouseEnter+=(s,e)=>{sq.BorderBrush=ColorOf("#8CF0D8");sq.BorderThickness=new Thickness(1.2);};
-                    sq.MouseLeave+=(s,e)=>{sq.BorderBrush=normalBorder;sq.BorderThickness=new Thickness(picked?1.5:1);};
-                    Canvas.SetLeft(sq,leftW+col*step);
-                    Canvas.SetTop(sq,topH+row*step);
-                    canvas.Children.Add(sq);
                 }
+                var positives=new List<double>();
+                int activeSlots=0;
+                double heatTotal=0;
+                for(int sl=0;sl<240;sl++) {
+                    double s=0;
+                    for(int k=0;k<pCount;k++) s+=slotMap[sl,k];
+                    if(s>0){positives.Add(s);activeSlots++;heatTotal+=s;}
+                }
+                ComputeHeatThresholds(positives,out t1,out t2,out t3);
+
+                const double cellW=28,cellH=11,stepX=32,stepY=14,leftW=42,topH=18;
+                canvas=new Canvas{Width=leftW+24*stepX-4,Height=topH+10*stepY-3};
+                for(int h=0;h<24;h+=2) {
+                    var hl=NumText(h.ToString("00")+"时",10.5,muted);
+                    Canvas.SetLeft(hl,leftW+h*stepX);Canvas.SetTop(hl,0);
+                    canvas.Children.Add(hl);
+                }
+                int[] minTicks={0,3,6,9};
+                foreach(int r in minTicks) {
+                    var ml=NumText((r*6).ToString("00")+"分",10,muted);
+                    Canvas.SetLeft(ml,0);Canvas.SetTop(ml,topH+r*stepY-2);
+                    canvas.Children.Add(ml);
+                }
+                var nowTime=Now;
+                bool isToday=(from==nowTime.Date);
+                for(int col=0;col<24;col++) {
+                    for(int row=0;row<10;row++) {
+                        int slot=col*10+row;
+                        var arr=new double[pCount];
+                        double val=0;
+                        for(int k=0;k<pCount;k++){arr[k]=slotMap[slot,k];val+=arr[k];}
+                        int lvl=val<=0?0:val<=t1?1:val<=t2?2:val<=t3?3:4;
+                        bool isFuture=isToday && (col>nowTime.Hour || (col==nowTime.Hour && row*6>nowTime.Minute));
+                        var normalBorder=ColorOf(lvl==0?"#1E2A3C":heatColors[lvl]);
+                        var sq=new Border {
+                            Width=cellW,Height=cellH,
+                            CornerRadius=new CornerRadius(2.5),
+                            Background=ColorOf(heatColors[lvl]),
+                            BorderBrush=normalBorder,
+                            BorderThickness=new Thickness(1),
+                            Opacity=isFuture?0.3:1.0
+                        };
+                        string slotTitle=String.Format("{0:yyyy/MM/dd}  {1:00}:{2:00} – {1:00}:{3:00}",from,col,row*6,row*6+5);
+                        if(val>0) sq.ToolTip=ChartTooltip(slotTitle,arr,val,responses,money);
+                        else sq.ToolTip=Text(slotTitle+(isFuture?"\n尚未到达":"\n该时段暂无用量"),11.5,muted);
+                        ToolTipService.SetInitialShowDelay(sq,60);
+                        sq.MouseEnter+=(s,e)=>{sq.BorderBrush=ColorOf("#8CF0D8");sq.BorderThickness=new Thickness(1.2);};
+                        sq.MouseLeave+=(s,e)=>{sq.BorderBrush=normalBorder;sq.BorderThickness=new Thickness(1);};
+                        Canvas.SetLeft(sq,leftW+col*stepX);
+                        Canvas.SetTop(sq,topH+row*stepY);
+                        canvas.Children.Add(sq);
+                    }
+                }
+                string totalStr=money?Money(heatTotal):Compact(heatTotal,false,"")+(responses?" 次":" Token");
+                footSummary=String.Format("{0}活跃 {1} 个时段（每 6 分钟）  ·  累计 {2}",from==Now.Date?"今日":from.ToString("MM/dd "),activeSlots,totalStr);
+            } else if(isWeekHeat) {
+                DateTime wStart=from;
+                int rowCount=(scope==1)?7:days;
+                var hourMap=new double[rowCount,24,pCount];
+                foreach(var r in heatSource) {
+                    int pIdx=IndexOfPlatform(r.platform);
+                    if(pIdx<0)continue;
+                    var t=DateTime.ParseExact(r.hour,"yyyy-MM-dd'T'HH",System.Globalization.CultureInfo.InvariantCulture);
+                    int rIdx=(t.Date-wStart).Days;
+                    if(rIdx>=0 && rIdx<rowCount && t.Hour>=0 && t.Hour<24) {
+                        hourMap[rIdx,t.Hour,pIdx]+=responses?r.calls:money?r.cost:r.total;
+                    }
+                }
+                var positives=new List<double>();
+                int activeHours=0;
+                double heatTotal=0;
+                for(int r=0;r<rowCount;r++) {
+                    for(int h=0;h<24;h++) {
+                        double s=0;
+                        for(int k=0;k<pCount;k++) s+=hourMap[r,h,k];
+                        if(s>0){positives.Add(s);activeHours++;heatTotal+=s;}
+                    }
+                }
+                ComputeHeatThresholds(positives,out t1,out t2,out t3);
+
+                const double cellW=27,cellH=14,stepX=31,stepY=18,leftW=68,topH=18;
+                canvas=new Canvas{Width=leftW+24*stepX-4,Height=topH+rowCount*stepY-4};
+                for(int h=0;h<24;h+=2) {
+                    var hl=NumText(h.ToString("00")+"时",10.5,muted);
+                    Canvas.SetLeft(hl,leftW+h*stepX);Canvas.SetTop(hl,0);
+                    canvas.Children.Add(hl);
+                }
+                var nowTime=Now;
+                for(int row=0;row<rowCount;row++) {
+                    DateTime d=wStart.AddDays(row);
+                    var wl=NumText(d.ToString("MM/dd ")+weekNames[(int)d.DayOfWeek],10.5,d==nowTime.Date?mint:muted);
+                    Canvas.SetLeft(wl,0);Canvas.SetTop(wl,topH+row*stepY-1);
+                    canvas.Children.Add(wl);
+                    for(int col=0;col<24;col++) {
+                        var arr=new double[pCount];
+                        double val=0;
+                        for(int k=0;k<pCount;k++){arr[k]=hourMap[row,col,k];val+=arr[k];}
+                        int lvl=val<=0?0:val<=t1?1:val<=t2?2:val<=t3?3:4;
+                        bool isFuture=d>nowTime.Date || (d==nowTime.Date && col>nowTime.Hour);
+                        var normalBorder=ColorOf(lvl==0?"#1E2A3C":heatColors[lvl]);
+                        var sq=new Border {
+                            Width=cellW,Height=cellH,
+                            CornerRadius=new CornerRadius(2.5),
+                            Background=ColorOf(heatColors[lvl]),
+                            BorderBrush=normalBorder,
+                            BorderThickness=new Thickness(1),
+                            Opacity=isFuture?0.3:1.0
+                        };
+                        string tipTitle=String.Format("{0:yyyy/MM/dd} {1}  {2:00}:00 – {2:00}:59",d,weekNames[(int)d.DayOfWeek],col);
+                        if(val>0) {
+                            sq.Cursor=System.Windows.Input.Cursors.Hand;
+                            DateTime pickedDate=d;
+                            sq.MouseLeftButtonUp+=(s,e)=>{
+                                selectedMode=0;selectedStart=selectedEnd=pickedDate;scope=4;DisplayReport();
+                            };
+                            sq.ToolTip=ChartTooltip(tipTitle,arr,val,responses,money);
+                        } else {
+                            sq.ToolTip=Text(tipTitle+(isFuture?"\n尚未到达":"\n该小时暂无用量"),11.5,muted);
+                        }
+                        ToolTipService.SetInitialShowDelay(sq,60);
+                        sq.MouseEnter+=(s,e)=>{sq.BorderBrush=ColorOf("#8CF0D8");sq.BorderThickness=new Thickness(1.2);};
+                        sq.MouseLeave+=(s,e)=>{sq.BorderBrush=normalBorder;sq.BorderThickness=new Thickness(1);};
+                        Canvas.SetLeft(sq,leftW+col*stepX);
+                        Canvas.SetTop(sq,topH+row*stepY);
+                        canvas.Children.Add(sq);
+                    }
+                }
+                string totalStr=money?Money(heatTotal):Compact(heatTotal,false,"")+(responses?" 次":" Token");
+                footSummary=String.Format("{0}活跃 {1} 小时  ·  累计 {2}",(scope==1?"本周":days+" 天"),activeHours,totalStr);
+            } else if(isMonthHeat) {
+                bool fullMonth=scope==2 || (scope==4 && selectedMode==1);
+                DateTime mStart=fullMonth?new DateTime(from.Year,from.Month,1):from;
+                int colCount=fullMonth?DateTime.DaysInMonth(mStart.Year,mStart.Month):days;
+                var bucketMap=new double[colCount,8,pCount];
+                foreach(var r in heatSource) {
+                    int pIdx=IndexOfPlatform(r.platform);
+                    if(pIdx<0)continue;
+                    var t=DateTime.ParseExact(r.hour,"yyyy-MM-dd'T'HH",System.Globalization.CultureInfo.InvariantCulture);
+                    int cIdx=(t.Date-mStart).Days;
+                    int bIdx=t.Hour/3;
+                    if(cIdx>=0 && cIdx<colCount && bIdx>=0 && bIdx<8) {
+                        bucketMap[cIdx,bIdx,pIdx]+=responses?r.calls:money?r.cost:r.total;
+                    }
+                }
+                var positives=new List<double>();
+                int activeDays=0;
+                double heatTotal=0;
+                for(int c=0;c<colCount;c++) {
+                    double daySum=0;
+                    for(int b=0;b<8;b++) {
+                        double s=0;
+                        for(int k=0;k<pCount;k++) s+=bucketMap[c,b,k];
+                        if(s>0){positives.Add(s);daySum+=s;heatTotal+=s;}
+                    }
+                    if(daySum>0) activeDays++;
+                }
+                ComputeHeatThresholds(positives,out t1,out t2,out t3);
+
+                double leftW=42,topH=18,stepY=16,cellH=13;
+                double stepX=Math.Min(36,Math.Max(18,Math.Floor(780.0/colCount)));
+                double cellW=stepX-4;
+                canvas=new Canvas{Width=leftW+colCount*stepX-4,Height=topH+8*stepY-3};
+
+                int lastTickCol=-10;
+                int minStride=fullMonth?4:Math.Max(2,(int)Math.Ceiling(colCount/8.0));
+                for(int c=0;c<colCount;c++) {
+                    DateTime d=mStart.AddDays(c);
+                    bool show=fullMonth
+                        ?(d.Day==1 || d.Day%5==0 || (d.Day==colCount && c-lastTickCol>=2))
+                        :(c==0 || c-lastTickCol>=minStride);
+                    if(show) {
+                        var dl=NumText(fullMonth?d.Day+"日":d.ToString("MM/dd"),10.5,muted);
+                        Canvas.SetLeft(dl,leftW+c*stepX);Canvas.SetTop(dl,0);
+                        canvas.Children.Add(dl);
+                        lastTickCol=c;
+                    }
+                }
+                int[] hourTicks={0,2,4,6};
+                foreach(int r in hourTicks) {
+                    var hl=NumText((r*3).ToString("00")+"时",10,muted);
+                    Canvas.SetLeft(hl,0);Canvas.SetTop(hl,topH+r*stepY-1);
+                    canvas.Children.Add(hl);
+                }
+                var nowTime=Now;
+                for(int col=0;col<colCount;col++) {
+                    DateTime d=mStart.AddDays(col);
+                    for(int row=0;row<8;row++) {
+                        int hStart=row*3,hEnd=row*3+2;
+                        var arr=new double[pCount];
+                        double val=0;
+                        for(int k=0;k<pCount;k++){arr[k]=bucketMap[col,row,k];val+=arr[k];}
+                        int lvl=val<=0?0:val<=t1?1:val<=t2?2:val<=t3?3:4;
+                        bool isFuture=d>nowTime.Date || (d==nowTime.Date && hStart>nowTime.Hour);
+                        var normalBorder=ColorOf(lvl==0?"#1E2A3C":heatColors[lvl]);
+                        var sq=new Border {
+                            Width=cellW,Height=cellH,
+                            CornerRadius=new CornerRadius(2.5),
+                            Background=ColorOf(heatColors[lvl]),
+                            BorderBrush=normalBorder,
+                            BorderThickness=new Thickness(1),
+                            Opacity=isFuture?0.3:1.0
+                        };
+                        string tipTitle=String.Format("{0:yyyy/MM/dd} {1}  {2:00}:00 – {3:00}:59",d,weekNames[(int)d.DayOfWeek],hStart,hEnd);
+                        if(val>0) {
+                            sq.Cursor=System.Windows.Input.Cursors.Hand;
+                            DateTime pickedDate=d;
+                            sq.MouseLeftButtonUp+=(s,e)=>{
+                                selectedMode=0;selectedStart=selectedEnd=pickedDate;scope=4;DisplayReport();
+                            };
+                            sq.ToolTip=ChartTooltip(tipTitle,arr,val,responses,money);
+                        } else {
+                            sq.ToolTip=Text(tipTitle+(isFuture?"\n尚未到达":"\n该时段暂无用量"),11.5,muted);
+                        }
+                        ToolTipService.SetInitialShowDelay(sq,60);
+                        sq.MouseEnter+=(s,e)=>{sq.BorderBrush=ColorOf("#8CF0D8");sq.BorderThickness=new Thickness(1.2);};
+                        sq.MouseLeave+=(s,e)=>{sq.BorderBrush=normalBorder;sq.BorderThickness=new Thickness(1);};
+                        Canvas.SetLeft(sq,leftW+col*stepX);
+                        Canvas.SetTop(sq,topH+row*stepY);
+                        canvas.Children.Add(sq);
+                    }
+                }
+                string totalStr=money?Money(heatTotal):Compact(heatTotal,false,"")+(responses?" 次":" Token");
+                footSummary=String.Format("{0}活跃 {1} 天（每格 3 小时）  ·  累计 {2}",(fullMonth?mStart.ToString("M 月"):days+" 天"),activeDays,totalStr);
+            } else {
+                DateTime gridStart=heatEnd.AddDays(-(int)heatEnd.DayOfWeek-52*7);
+                var dayMap=new Dictionary<string,double[]>();
+                foreach(var r in heatSource) {
+                    int pIdx=IndexOfPlatform(r.platform);
+                    if(pIdx<0)continue;
+                    string dKey=r.hour.Substring(0,10);
+                    double[] arr;
+                    if(!dayMap.TryGetValue(dKey,out arr)) {arr=new double[pCount];dayMap[dKey]=arr;}
+                    arr[pIdx]+=responses?r.calls:money?r.cost:r.total;
+                }
+                var positives=new List<double>();
+                int activeDays=0;
+                double heatTotal=0;
+                for(DateTime d=gridStart;d<=heatEnd;d=d.AddDays(1)) {
+                    double[] arr;
+                    if(dayMap.TryGetValue(d.ToString("yyyy-MM-dd"),out arr)) {
+                        double s=arr.Sum();
+                        if(s>0){positives.Add(s);activeDays++;heatTotal+=s;}
+                    }
+                }
+                ComputeHeatThresholds(positives,out t1,out t2,out t3);
+                const double cell=13,step=16,leftW=34,topH=18;
+                canvas=new Canvas{Width=leftW+53*step-3,Height=topH+7*step-3};
+
+                int lastMonth=-1;
+                double lastLabelX=-100;
+                for(int col=0;col<53;col++) {
+                    DateTime weekStart=gridStart.AddDays(col*7);
+                    if(weekStart>heatEnd)break;
+                    int m=weekStart.Month;
+                    bool showMonth=(col==0) || (m!=lastMonth);
+                    if(col==0) {
+                        DateTime nextWeek=gridStart.AddDays(7);
+                        if(nextWeek.Month!=m && step<36) showMonth=false;
+                    }
+                    double x=leftW+col*step;
+                    if(showMonth && x-lastLabelX>=36) {
+                        var ml=Text(m+"月",10.5,muted);
+                        Canvas.SetLeft(ml,x);Canvas.SetTop(ml,0);
+                        canvas.Children.Add(ml);
+                        lastLabelX=x;
+                    }
+                    lastMonth=m;
+                }
+                for(int row=0;row<7;row++) {
+                    if(row!=1 && row!=3 && row!=5)continue;
+                    var wl=Text(weekNames[row],10.5,muted);
+                    Canvas.SetLeft(wl,0);Canvas.SetTop(wl,topH+row*step-1);
+                    canvas.Children.Add(wl);
+                }
+                for(int col=0;col<53;col++) {
+                    for(int row=0;row<7;row++) {
+                        DateTime date=gridStart.AddDays(col*7+row);
+                        if(date>heatEnd)continue;
+                        string dKey=date.ToString("yyyy-MM-dd");
+                        double[] arr;
+                        double val=dayMap.TryGetValue(dKey,out arr)?arr.Sum():0;
+                        int lvl=val<=0?0:val<=t1?1:val<=t2?2:val<=t3?3:4;
+                        bool picked=scope==4 && selectedMode==0 && selectedStart==date;
+                        var normalBorder=ColorOf(picked?"#F2F5F9":lvl==0?"#1E2A3C":heatColors[lvl]);
+                        var sq=new Border {
+                            Width=cell,Height=cell,
+                            CornerRadius=new CornerRadius(2.5),
+                            Background=ColorOf(heatColors[lvl]),
+                            BorderBrush=normalBorder,
+                            BorderThickness=new Thickness(picked?1.5:1)
+                        };
+                        if(val>0) {
+                            sq.Cursor=System.Windows.Input.Cursors.Hand;
+                            DateTime pickedDate=date;
+                            sq.MouseLeftButtonUp+=(s,e)=>{
+                                selectedMode=0;selectedStart=selectedEnd=pickedDate;scope=4;DisplayReport();
+                            };
+                            sq.ToolTip=ChartTooltip(date.ToString("yyyy/MM/dd")+" · "+weekNames[row],arr,val,responses,money);
+                        } else {
+                            sq.ToolTip=Text(date.ToString("yyyy/MM/dd")+" · "+weekNames[row]+"\n当日暂无用量",11.5,muted);
+                        }
+                        ToolTipService.SetInitialShowDelay(sq,60);
+                        sq.MouseEnter+=(s,e)=>{sq.BorderBrush=ColorOf("#8CF0D8");sq.BorderThickness=new Thickness(1.2);};
+                        sq.MouseLeave+=(s,e)=>{sq.BorderBrush=normalBorder;sq.BorderThickness=new Thickness(picked?1.5:1);};
+                        Canvas.SetLeft(sq,leftW+col*step);
+                        Canvas.SetTop(sq,topH+row*step);
+                        canvas.Children.Add(sq);
+                    }
+                }
+                string totalStr=money?Money(heatTotal):Compact(heatTotal,false,"")+(responses?" 次":" Token");
+                footSummary=String.Format("{0}活跃 {1} 天  ·  累计 {2}",heatSpanLabel,activeDays,totalStr);
             }
+
             var vb=new Viewbox{
                 Stretch=Stretch.Uniform,
-                MaxHeight=162,
+                MaxHeight=172,
                 HorizontalAlignment=HorizontalAlignment.Stretch,
                 Margin=new Thickness(0,14,0,0),
                 Child=canvas
@@ -1282,8 +2065,7 @@ partial class Meter : Window {
 
             var foot=Columns(1,0);
             foot.Margin=new Thickness(0,10,0,0);
-            string totalStr=money?Money(heatTotal):Compact(heatTotal,false,"")+(responses?" 次":" Token");
-            Put(foot,0,NumText(String.Format("{0}活跃 {1} 天  ·  累计 {2}",heatSpanLabel,activeDays,totalStr),11,muted));
+            Put(foot,0,NumText(footSummary,11,muted));
             var scaleRow=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
             var lessTxt=Text("少",10.5,dim);lessTxt.Margin=new Thickness(0,0,6,0);
             scaleRow.Children.Add(lessTxt);
@@ -1581,11 +2363,32 @@ partial class Meter : Window {
                     freePill.HorizontalAlignment=HorizontalAlignment.Right;
                     Put(rowGrid,6,freePill);
                 } else if(t.missing>0) {
+                    string clickModel=name;
                     var missPill=Pill("未定价","#2B2318","#FFBA78","#463823",10.5);
                     missPill.HorizontalAlignment=HorizontalAlignment.Right;
+                    missPill.Cursor=System.Windows.Input.Cursors.Hand;
+                    missPill.ToolTip="点击为该模型设置自定义单价";
+                    missPill.MouseLeftButtonUp+=(s,e)=>Settings(true,clickModel=="unknown"?null:clickModel);
                     Put(rowGrid,6,missPill);
                 } else {
-                    var cCost=NumText(Money(t.cost),12.5,ink,true);cCost.TextAlignment=TextAlignment.Right;Put(rowGrid,6,cCost);
+                    var cCost=NumText(Money(t.cost),12.5,ink,true);cCost.TextAlignment=TextAlignment.Right;
+                    ModelPriceInfo mpi;
+                    if(report!=null && report.modelPricing!=null && report.modelPricing.TryGetValue(name,out mpi) && mpi!=null && mpi.rate!=null && mpi.rate.Length==3) {
+                        string srcLabel=mpi.source=="custom"?"自定义单价":mpi.source=="online"?("在线匹配 · "+mpi.matched):"内置规则";
+                        var tip=new StackPanel{MinWidth=180};
+                        var tHead=Text(srcLabel,12,mpi.source=="online"?mint:mpi.source=="custom"?"#78B7FF":soft,true);
+                        tHead.Margin=new Thickness(0,0,0,4);
+                        tip.Children.Add(tHead);
+                        tip.Children.Add(NumText(String.Format("输入 ${0}  ·  缓存 ${1}  ·  输出 ${2}",FmtRate(mpi.rate[0]),FmtRate(mpi.rate[1]),FmtRate(mpi.rate[2])),11.5,muted));
+                        var unitNote=Text("单位：美元 / 百万 Token（点击可修改）",10.5,dim);
+                        unitNote.Margin=new Thickness(0,4,0,0);
+                        tip.Children.Add(unitNote);
+                        cCost.ToolTip=tip;
+                        cCost.Cursor=System.Windows.Input.Cursors.Hand;
+                        string clickModel=name;
+                        cCost.MouseLeftButtonUp+=(s,e)=>Settings(true,clickModel);
+                    }
+                    Put(rowGrid,6,cCost);
                 }
             }
 

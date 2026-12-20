@@ -246,22 +246,136 @@ function parseGeneric(file,provider) {
   } catch {errors++;}
   return {events:[...records.values()],errors,id:file,provider};
 }
-function prices(name,hour) {
-  if (/^deepseek-(v4-pro|v4-flash|v4-flash-vision-exp|v4\.1-flash(-1214)?|flash)$/.test(name)) {
+function deepseekOfficialPrice(name,hour) {
+  const clean=name.includes('/')?name.split('/').slice(1).join('/'):name;
+  if (/^deepseek-(v4-pro|v4-flash|v4-flash-vision-exp|v4\.1-flash(-1214)?|flash)$/.test(clean)) {
     const day=new Date(hour.slice(0,10)+'T00:00:00Z').getUTCDay();
     const h=Number(hour.slice(-2));
     const peak=day>=1 && day<=5 && ((h>=9 && h<12) || (h>=14 && h<18));
-    const unit=name==='deepseek-v4-pro'?[.66,.022,1.98]:[.15,.003,.6];
+    const unit=clean==='deepseek-v4-pro'?[.66,.022,1.98]:[.15,.003,.6];
     return unit.map(v=>v*(peak?2:1));
   }
-  if (/^gpt-6\.[23]-astra(?:-\d{4}-\d\d-\d\d)?$/.test(name)) return [8,.4,40];
-  if (/^gpt-6(?:\.[12])?-sol$/.test(name)) return [2,name==='gpt-6-sol' ? .2 : .1,10];
-  if (name==='gpt-6.1-terra') return [1,.05,5];
-  if (name==='gpt-6-luna') return [.1,.01,.5];
-  if (name==='gpt-6-astra') return [10,1,50];
-  if (name==='gemini-4-hydrogen') return [1.5,.075,7.5];
-  if (name==='gemini-4-neon') return [3,.15,15];
-  if (name==='gemini-4-carbon') return [4,.2,20];
+}
+function builtinFallbackPrice(name) {
+  const clean=name.includes('/')?name.split('/').slice(1).join('/'):name;
+  if (/^gpt-6\.[23]-astra(?:-\d{4}-\d\d-\d\d)?$/.test(clean)) return [8,.4,40];
+  if (/^gpt-6(?:\.[12])?-sol$/.test(clean)) return [2,clean==='gpt-6-sol' ? .2 : .1,10];
+  if (clean==='gpt-6.1-terra') return [1,.05,5];
+  if (clean==='gpt-6-luna') return [.1,.01,.5];
+  if (clean==='gpt-6-astra') return [10,1,50];
+  if (clean==='gemini-4-hydrogen') return [1.5,.075,7.5];
+  if (clean==='gemini-4-neon') return [3,.15,15];
+  if (clean==='gemini-4-carbon') return [4,.2,20];
+}
+let customPriceCache={path:'',mtime:-1,map:new Map()};
+function loadCustomPrices() {
+  const cfg=process.env.TOKENFLOW_CUSTOM_PRICES;
+  if(!cfg || !fs.existsSync(cfg)) {
+    customPriceCache={path:cfg||'',mtime:-1,map:new Map()};
+    return customPriceCache.map;
+  }
+  try {
+    const mtime=fs.statSync(cfg).mtimeMs;
+    if(customPriceCache.path===cfg && customPriceCache.mtime===mtime) return customPriceCache.map;
+    const raw=JSON.parse(fs.readFileSync(cfg,'utf8').replace(/^\uFEFF/,''));
+    const map=new Map();
+    if(raw && typeof raw==='object' && !Array.isArray(raw)) {
+      for(const [k,v] of Object.entries(raw)) {
+        const key=String(k||'').trim().toLowerCase();
+        if(!key || !Array.isArray(v) || v.length!==3)continue;
+        const arr=v.map(Number);
+        if(arr.every(n=>Number.isFinite(n) && n>=0)) map.set(key,arr);
+      }
+    }
+    customPriceCache={path:cfg,mtime,map};
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+const PREFERRED_VENDORS=['openai/','anthropic/','google/','deepseek/','qwen/','moonshotai/','z-ai/','minimax/','xiaomi/','tencent/','stepfun/','x-ai/','meta-llama/','mistralai/'];
+let onlinePriceCache={path:'',mtime:-1,idx:{exact:new Map(),norm:new Map()}};
+function loadOnlinePrices() {
+  const cfg=process.env.TOKENFLOW_ONLINE_PRICES;
+  if(!cfg || !fs.existsSync(cfg)) {
+    onlinePriceCache={path:cfg||'',mtime:-1,idx:{exact:new Map(),norm:new Map()}};
+    return onlinePriceCache.idx;
+  }
+  try {
+    const mtime=fs.statSync(cfg).mtimeMs;
+    if(onlinePriceCache.path===cfg && onlinePriceCache.mtime===mtime) return onlinePriceCache.idx;
+    const raw=JSON.parse(fs.readFileSync(cfg,'utf8').replace(/^\uFEFF/,''));
+    const models=raw && raw.models && typeof raw.models==='object' && !Array.isArray(raw.models)?raw.models:{};
+    const exact=new Map(), norm=new Map();
+    const entries=Object.entries(models);
+    const ordered=[];
+    const rest=[];
+    const byVendor=new Map();
+    for(const v of PREFERRED_VENDORS) byVendor.set(v,[]);
+    for(const item of entries) {
+      const low=String(item[0]||'').trim().toLowerCase();
+      const pv=PREFERRED_VENDORS.find(p=>low.startsWith(p));
+      if(pv) byVendor.get(pv).push(item);
+      else rest.push(item);
+    }
+    for(const v of PREFERRED_VENDORS) ordered.push(...byVendor.get(v));
+    ordered.push(...rest);
+    const stripDate=s=>s.replace(/-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$/,'');
+    for(const [fullId,val] of ordered) {
+      if(!Array.isArray(val) || val.length!==3)continue;
+      const rate=val.map(Number);
+      if(!rate.every(n=>Number.isFinite(n) && n>=0))continue;
+      const low=String(fullId||'').trim().toLowerCase();
+      if(!low)continue;
+      const slug=low.includes('/')?low.split('/').slice(1).join('/'):low;
+      const rec={id:String(fullId),rate};
+      if(!exact.has(low)) exact.set(low,rec);
+      if(slug && !exact.has(slug)) exact.set(slug,rec);
+      const nKey=slug.replace(/\./g,'-');
+      if(nKey && !norm.has(nKey)) norm.set(nKey,rec);
+      const sd=stripDate(slug);
+      if(sd && sd!==slug) {
+        if(!norm.has(sd)) norm.set(sd,rec);
+        const sdn=sd.replace(/\./g,'-');
+        if(!norm.has(sdn)) norm.set(sdn,rec);
+      }
+    }
+    const idx={exact,norm};
+    onlinePriceCache={path:cfg,mtime,idx};
+    return idx;
+  } catch {
+    return {exact:new Map(),norm:new Map()};
+  }
+}
+function resolvePrice(model,hour,customMap,onlineIdx) {
+  const low=String(model||'').trim().toLowerCase();
+  const noVendor=low.includes('/')?low.split('/').slice(1).join('/'):low;
+  if(customMap) {
+    const c=customMap.get(low) || customMap.get(noVendor);
+    if(c) return {rate:c,source:'custom',matched:customMap.has(low)?low:noVendor};
+  }
+  const ds=deepseekOfficialPrice(low,hour) || deepseekOfficialPrice(noVendor,hour);
+  if(ds) return {rate:ds,source:'builtin',matched:noVendor};
+  if(low==='codex-auto-review') return {rate:null,source:'free',matched:low};
+  if(low && low!=='unknown' && onlineIdx) {
+    let hit=onlineIdx.exact.get(low) || onlineIdx.exact.get(noVendor) || onlineIdx.norm.get(noVendor.replace(/\./g,'-'));
+    if(!hit) {
+      let cand=noVendor;
+      for(let i=0;i<3;i++) {
+        const next=cand
+          .replace(/-(?:20\d{6}|20\d{2}-\d{2}-\d{2}|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$/,'')
+          .replace(/-(?:preview|latest|exp|experimental|tiered|online|beta)$/,'');
+        if(!next || next===cand) break;
+        cand=next;
+        hit=onlineIdx.exact.get(cand) || onlineIdx.norm.get(cand.replace(/\./g,'-'));
+        if(hit) break;
+      }
+    }
+    if(hit) return {rate:hit.rate,source:'online',matched:hit.id};
+  }
+  const fb=builtinFallbackPrice(low) || builtinFallbackPrice(noVendor);
+  if(fb) return {rate:fb,source:'builtin',matched:noVendor};
+  return null;
 }
 function loadOverrides() {
   const cfg=process.env.TOKENFLOW_CONFIG;
@@ -287,8 +401,10 @@ function loadCustomProviders() {
 }
 function scan(cutoff) {
   let errors=0, skippedZstd=false;
-  const active=new Set(), sessions=new Map(), groups=new Map(), seenDirs=new Set();
+  const active=new Set(), sessions=new Map(), groups=new Map(), sliceMap=new Map(), seenDirs=new Set();
   const ov=loadOverrides(), customList=loadCustomProviders(), home=os.homedir();
+  const customPrices=loadCustomPrices(), onlineIndex=loadOnlinePrices();
+  const modelPricing={};
   const appData=process.env.APPDATA || path.join(home,'AppData','Roaming');
   const files={A:0,C:0,W:0,D:0,Q:0,L:0,G:0,O:0,R:0};
   for(const cp of customList) files[cp.key]=0;
@@ -451,21 +567,37 @@ function scan(cutoff) {
       const time=parseTime(e.time,NaN);
       if(!Number.isFinite(time) || hit>input || Math.min(...v)<0) {errors++;continue;}
       if(cutoff && time>cutoff) continue;
-      const hour=new Date(time+8*3600000).toISOString().slice(0,13);
+      const d8=new Date(time+8*3600000);
+      const iso8=d8.toISOString();
+      const hour=iso8.slice(0,13);
+      const day=iso8.slice(0,10);
+      const slot=d8.getUTCHours()*10+Math.floor(d8.getUTCMinutes()/6);
       const model=(e.model || 'unknown').replace(/-(?:low|medium|high|xhigh|extra-high)$/,'');
       const key=[platform,hour,model].join('/');
       if(!groups.has(key)) groups.set(key,{platform,hour,model,total:0,raw:0,hit:0,out:0,cost:0,missing:0,calls:0});
       const g=groups.get(key);
       g.calls++;g.total+=total;g.raw+=input-hit;g.hit+=hit;g.out+=out;
-      const rate=prices(model,hour);
-      if(rate) {
+      const resolved=resolvePrice(model,hour,customPrices,onlineIndex);
+      if(resolved) {
+        modelPricing[model]={source:resolved.source,matched:resolved.matched,rate:resolved.rate};
+      } else {
+        modelPricing[model]={source:'missing',matched:'',rate:null};
+      }
+      let deltaCost=0;
+      if(resolved && resolved.rate) {
+        const rate=resolved.rate;
         const large=platform==='C' && input>272000;
         const base=(input-hit+write*.25)*rate[0]+hit*rate[1];
-        g.cost+=(base*(large?2:1)+out*rate[2]*(large?1.5:1))/1e6;
-      } else if(model!=='codex-auto-review') g.missing+=total;
+        deltaCost=(base*(large?2:1)+out*rate[2]*(large?1.5:1))/1e6;
+        g.cost+=deltaCost;
+      } else if(!(resolved && resolved.source==='free')) g.missing+=total;
+      const skey=platform+'/'+day+'/'+slot;
+      if(!sliceMap.has(skey)) sliceMap.set(skey,{platform,day,slot,total:0,cost:0,calls:0});
+      const sl=sliceMap.get(skey);
+      sl.calls++;sl.total+=total;sl.cost+=deltaCost;
     }
   }
-  return {files,errors,zstd:hasZstd,skippedZstd,rows:[...groups.values()]};
+  return {files,errors,zstd:hasZstd,skippedZstd,rows:[...groups.values()],slices:[...sliceMap.values()],modelPricing};
 }
 if(process.argv[2]==='test') {
   const result=scan(Date.parse('2026-12-17T12:16:39.999Z'));

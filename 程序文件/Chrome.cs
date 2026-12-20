@@ -259,7 +259,8 @@ partial class Meter {
             Option("显示平台",visible.Count+" / "+allPlatforms.Count+"    ›",EditPlatforms);
             Option("数据目录与扩展","路径与自定义    ›",()=>EditPaths(false));
             Option("切换币种",cny?"CNY  ⇄  USD":"USD  ⇄  CNY",()=>{cny=!cny;DisplayReport();});
-            Option("计价设置","汇率与单价    ›",Settings);
+            Option("更新模型价格",fetchingPrices?"更新中…":(priceCount>0?priceCount+" 个模型":"立即获取"),()=>FetchPrices(true));
+            Option("计价与价目表","汇率与单价    ›",Settings);
         }
         var p=target.TranslatePoint(new Point(target.ActualWidth,target.ActualHeight),shell);
         flyout.Margin=new Thickness(0,p.Y+8,Math.Max(12,shell.ActualWidth-p.X),0);
